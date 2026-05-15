@@ -42,17 +42,19 @@ O script tem um botao flutuante `WA ON` ou `WA OFF` para abrir e fechar o painel
    - `Uma resposta pendente por vez`: impede varios envios simultaneos
 6. As alteracoes sao salvas automaticamente.
 7. Ligue `Ativar automacao`.
-8. Use `Resetar` se quiser zerar a memoria da sessao atual do chat e ignorar como base tudo que ja esta visivel.
+8. Use `Resetar` se quiser limpar tudo: contatos marcados, contatos detectados e cache interno dos chats.
 9. Use `Enviar teste` para mandar uma mensagem de prova no chat aberto usando a primeira resposta configurada.
 
 ## Comportamento
 
 - Vale para o chat aberto no momento.
 - Ao trocar de conversa, o script passa a observar o novo chat.
+- Os contatos marcados agora ficam separados por conversa, para nao misturar nomes de chats diferentes.
 - Mensagens antigas do chat nao sao respondidas automaticamente ao abrir ou trocar de conversa.
 - O script guarda uma base do momento em que voce entrou no chat para evitar que mensagens antigas reaparecidas pelo DOM sejam disparadas de novo.
 - Mensagens de sistema sao ignoradas.
 - O painel mostra contatos detectados no chat para facilitar marcar quem pode disparar resposta.
+- O botao `Resetar` limpa a memoria interna completa do script, inclusive contatos detectados e contatos marcados.
 - Gatilhos e respostas usam uma lista visual com botoes `+` e `-`.
 - Quando um trigger bate, apenas uma resposta aleatoria e escolhida por vez.
 - Existe protecao contra flood por cooldown global, cooldown por remetente, duplicidade e limite por janela.

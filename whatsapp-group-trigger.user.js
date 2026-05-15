@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WhatsApp Current Chat Trigger
 // @namespace    https://github.com/openai/codex
-// @version      0.5.0
+// @version      0.5.1
 // @description  Replies in the current WhatsApp chat when watched senders post trigger messages.
 // @match        https://web.whatsapp.com/*
 // @grant        GM_getValue
@@ -27,6 +27,7 @@
   const DEFAULT_CONFIG = {
     active: false,
     watchedSenders: "",
+    watchedSendersByChat: {},
     triggers: "",
     responses: "sim",
     matchMode: "contains",
@@ -139,9 +140,12 @@
     const minDelay = toPositiveNumber(config.randomDelayMinMs, DEFAULT_CONFIG.randomDelayMinMs);
     const maxDelay = Math.max(minDelay, toPositiveNumber(config.randomDelayMaxMs, DEFAULT_CONFIG.randomDelayMaxMs));
 
+    const watchedSendersByChat = normalizeWatchedSendersByChat(config.watchedSendersByChat);
+
     return {
       active: Boolean(config.active),
       watchedSenders: String(config.watchedSenders || "").trim(),
+      watchedSendersByChat,
       triggers: String(config.triggers || "").trim(),
       responses: String(config.responses || "").trim(),
       matchMode: config.matchMode === "exact" ? "exact" : "contains",
@@ -156,6 +160,27 @@
       singlePendingReply: config.singlePendingReply !== false,
       debug: config.debug !== false,
     };
+  }
+
+  function normalizeWatchedSendersByChat(rawValue) {
+    if (!rawValue || typeof rawValue !== "object") {
+      return {};
+    }
+
+    const entries = Object.entries(rawValue);
+    const normalizedEntries = [];
+
+    for (const [chatKey, rawSenders] of entries) {
+      const normalizedChatKey = normalizeText(chatKey);
+      const normalizedSenders = listToConfigString(parseMultilineList(rawSenders));
+      if (!normalizedChatKey || !normalizedSenders) {
+        continue;
+      }
+
+      normalizedEntries.push([normalizedChatKey, normalizedSenders]);
+    }
+
+    return Object.fromEntries(normalizedEntries);
   }
 
   function toPositiveNumber(value, fallbackValue) {
@@ -226,8 +251,55 @@
     return digits || normalizeText(text);
   }
 
+  function getWatchedSendersForChat(chatKey = state.currentChatKey) {
+    const normalizedChatKey = normalizeText(chatKey);
+    if (!normalizedChatKey) {
+      return String(state.config.watchedSenders || "").trim();
+    }
+
+    return String(state.config.watchedSendersByChat?.[normalizedChatKey] || "").trim();
+  }
+
+  function getWatchedSenderRulesForChat(chatKey = state.currentChatKey) {
+    return parseMultilineList(getWatchedSendersForChat(chatKey));
+  }
+
+  function applyWatchedSendersToConfig(configLike, rawText, chatKey = state.currentChatKey) {
+    const normalizedChatKey = normalizeText(chatKey);
+    const normalizedText = listToConfigString(parseMultilineList(rawText));
+    const watchedSendersByChat = {
+      ...(configLike.watchedSendersByChat || {}),
+    };
+
+    if (normalizedChatKey) {
+      if (normalizedText) {
+        watchedSendersByChat[normalizedChatKey] = normalizedText;
+      } else {
+        delete watchedSendersByChat[normalizedChatKey];
+      }
+    }
+
+    return {
+      ...configLike,
+      watchedSenders: normalizedText,
+      watchedSendersByChat,
+    };
+  }
+
+  function renderCurrentChatSenders() {
+    if (!state.panel) {
+      return;
+    }
+
+    if (state.ui.watchedSenders) {
+      state.ui.watchedSenders.value = getWatchedSendersForChat();
+    }
+
+    renderSenderSuggestions();
+  }
+
   function senderMatches(senderName) {
-    const rules = parseMultilineList(state.config.watchedSenders);
+    const rules = getWatchedSenderRulesForChat();
     if (!rules.length) {
       return true;
     }
@@ -513,8 +585,19 @@
     state.replyHistory = [];
     state.lastReplyBySender.clear();
     state.lastTriggerBySignature.clear();
-    state.seenMessageKeyCountsByChat.delete(state.currentChatKey);
-    state.chatBaselineMsByChat.delete(state.currentChatKey);
+    state.seenMessageKeyCountsByChat.clear();
+    state.chatBaselineMsByChat.clear();
+    state.recentSenders = [];
+    state.selfSenderNames.clear();
+
+    saveConfig(
+      {
+        ...state.config,
+        watchedSenders: "",
+        watchedSendersByChat: {},
+      },
+      { silent: true, rerender: false }
+    );
 
     if (!keepLog) {
       state.logLines = [];
@@ -524,8 +607,9 @@
     }
 
     syncCurrentChat(true);
+    renderCurrentChatSenders();
     refreshStatus();
-    log("Estado do script resetado. As mensagens visiveis atuais foram ignoradas como base.", true);
+    log("Reset completo feito. Contatos marcados, cache de chats e memoria interna foram limpos.", true);
   }
 
   function getCurrentChatTitle() {
@@ -987,7 +1071,10 @@
     state.chatBaselineMsByChat.set(state.currentChatKey, Date.now());
     state.pendingReplies.clear();
     state.pendingTriggerSignatures.clear();
+    state.recentSenders = [];
+    renderCurrentChatSenders();
     seedCurrentMessagesAsSeen();
+    renderCurrentChatSenders();
     log(`Chat sincronizado: ${getCurrentChatTitle()}. Mensagens antigas foram ignoradas.`, true);
     refreshStatus();
     return true;
@@ -1138,7 +1225,7 @@
 
     const currentTitle = getCurrentChatTitle() || "nenhuma conversa aberta";
     const activeText = state.config.active ? "ativo" : "pausado";
-    const senderCount = parseMultilineList(state.config.watchedSenders).length || "todos";
+    const senderCount = getWatchedSenderRulesForChat().length || "todos";
     pruneProtectionState();
     state.ui.status.textContent = `Status: ${activeText} | chat atual: ${currentTitle} | remetentes: ${senderCount} | fila: ${state.pendingReplies.size} | janela: ${state.replyHistory.length}`;
     state.ui.toggle.checked = state.config.active;
@@ -1618,9 +1705,10 @@
   }
 
   function readConfigFromPanel() {
-    return {
+    return applyWatchedSendersToConfig({
       active: state.ui.toggle.checked,
       watchedSenders: state.ui.watchedSenders.value,
+      watchedSendersByChat: { ...(state.config.watchedSendersByChat || {}) },
       triggers: listToConfigString(getListValuesFromContainer(state.ui.triggerList)),
       responses: listToConfigString(getListValuesFromContainer(state.ui.responseList)),
       matchMode: state.ui.matchMode.value,
@@ -1634,7 +1722,7 @@
       blockWhileTyping: state.ui.blockWhileTyping.checked,
       singlePendingReply: state.ui.singlePendingReply.checked,
       debug: state.ui.debug.checked,
-    };
+    }, state.ui.watchedSenders.value);
   }
 
   function renderConfig() {
@@ -1643,7 +1731,7 @@
     }
 
     state.ui.toggle.checked = state.config.active;
-    state.ui.watchedSenders.value = state.config.watchedSenders;
+    state.ui.watchedSenders.value = getWatchedSendersForChat();
     setListValuesInContainer(state.ui.triggerList, "trigger", parseMultilineList(state.config.triggers), "Ex: ou");
     setListValuesInContainer(state.ui.responseList, "response", parseMultilineList(state.config.responses), "Ex: pode enviar");
     state.ui.matchMode.value = state.config.matchMode;
