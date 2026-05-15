@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WhatsApp Current Chat Trigger
 // @namespace    https://github.com/openai/codex
-// @version      0.5.2
+// @version      0.5.3
 // @description  Replies in the current WhatsApp chat when watched senders post trigger messages.
 // @match        https://web.whatsapp.com/*
 // @grant        GM_getValue
@@ -950,10 +950,19 @@
 
   function getMessageText(node, senderName) {
     const containers = [];
-    if (node instanceof HTMLElement && node.matches('[data-testid="msg-text"], .selectable-text, .copyable-text')) {
+    const primaryTextSelector = '[data-testid="msg-text"], [data-testid="selectable-text"], .selectable-text';
+    if (node instanceof HTMLElement && node.matches(primaryTextSelector)) {
       containers.push(node);
     }
-    containers.push(...Array.from(node.querySelectorAll('[data-testid="msg-text"], .selectable-text, .copyable-text')));
+    containers.push(...Array.from(node.querySelectorAll(primaryTextSelector)));
+
+    if (!containers.length) {
+      if (node instanceof HTMLElement && node.matches(".copyable-text")) {
+        containers.push(node);
+      }
+      containers.push(...Array.from(node.querySelectorAll(".copyable-text")));
+    }
+
     const parts = [];
 
     for (const container of containers) {
@@ -972,6 +981,26 @@
     return cleanMessageText(fallback.slice(0, 500), senderName);
   }
 
+  function getMessageDirection(node) {
+    const messageNode =
+      node.closest?.(".message-in, .message-out") ||
+      node.querySelector?.(".message-in, .message-out");
+
+    if (!(messageNode instanceof HTMLElement)) {
+      return "";
+    }
+
+    if (messageNode.classList.contains("message-out")) {
+      return "out";
+    }
+
+    if (messageNode.classList.contains("message-in")) {
+      return "in";
+    }
+
+    return "";
+  }
+
   function parseMessageNode(node) {
     const metaNode =
       (node instanceof HTMLElement && node.matches("[data-pre-plain-text]") ? node : null) ||
@@ -985,11 +1014,13 @@
       metaNode?.closest("[data-id]")?.getAttribute("data-id") ||
       `${sender}|${text}`;
     const normalizedSender = normalizeText(sender);
-    const isOutgoingById = /^3EB0/i.test(id);
-    if (isOutgoingById && normalizedSender) {
+    const direction = getMessageDirection(node);
+    if (direction === "out" && normalizedSender) {
       state.selfSenderNames.add(normalizedSender);
     }
-    const isOutgoing = isOutgoingById || (normalizedSender && state.selfSenderNames.has(normalizedSender));
+    const isOutgoing =
+      direction === "out" ||
+      (direction !== "in" && normalizedSender && state.selfSenderNames.has(normalizedSender));
     const isSystem = !metaText || !sender;
 
     if (!text) {
@@ -1045,50 +1076,89 @@
 
   function findSendButton() {
     const selectors = [
-      '#main footer [data-testid="compose-btn-send"]',
       '#main footer button[aria-label="Enviar"]',
       '#main footer button[aria-label="Send"]',
+      '#main footer [data-testid="compose-btn-send"]',
+      '#main footer button span[data-icon="send"]',
+      '#main footer button span[data-icon="wds-ic-send-filled"]',
     ];
 
     for (const selector of selectors) {
       const node = document.querySelector(selector);
-      if (node instanceof HTMLElement) {
-        return node;
+      const button = node instanceof HTMLButtonElement ? node : node?.closest?.("button");
+      if (button instanceof HTMLButtonElement) {
+        return button;
       }
     }
 
-    const icon = document.querySelector('#main footer span[data-icon="send"]');
+    const icon = document.querySelector('#main footer [data-icon*="send"]');
     return icon instanceof HTMLElement ? icon.closest("button") : null;
   }
 
   function isComposerBusy(composer) {
-    return Boolean(composer.innerText && composer.innerText.trim());
+    return Boolean(getComposerText(composer));
   }
 
-  function setComposerText(composer, text) {
+  function getComposerText(composer) {
+    return String(composer?.innerText || composer?.textContent || "")
+      .replace(/\u00a0/g, " ")
+      .trim();
+  }
+
+  function selectComposerContents(composer) {
     composer.focus();
 
     const selection = window.getSelection();
-    if (selection) {
-      const range = document.createRange();
-      range.selectNodeContents(composer);
-      selection.removeAllRanges();
-      selection.addRange(range);
+    if (!selection) {
+      return;
     }
 
-    document.execCommand("delete", false);
-    composer.textContent = text;
+    const range = document.createRange();
+    range.selectNodeContents(composer);
+    selection.removeAllRanges();
+    selection.addRange(range);
+  }
 
-    composer.dispatchEvent(
-      new InputEvent("input", {
-        bubbles: true,
-        cancelable: true,
-        data: text,
-        inputType: "insertText",
-      })
-    );
+  function dispatchComposerInput(composer, text, inputType = "insertText") {
+    try {
+      composer.dispatchEvent(
+        new InputEvent("input", {
+          bubbles: true,
+          cancelable: true,
+          data: text,
+          inputType,
+        })
+      );
+    } catch (error) {
+      composer.dispatchEvent(new Event("input", { bubbles: true, cancelable: true }));
+    }
 
     composer.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+
+  function clearComposerText(composer) {
+    selectComposerContents(composer);
+    document.execCommand("delete", false);
+
+    if (getComposerText(composer)) {
+      composer.textContent = "";
+      dispatchComposerInput(composer, "", "deleteContentBackward");
+    }
+  }
+
+  function setComposerText(composer, text) {
+    clearComposerText(composer);
+    selectComposerContents(composer);
+
+    const inserted = document.execCommand("insertText", false, text);
+    if (inserted) {
+      return;
+    }
+
+    if (getComposerText(composer) !== text.trim()) {
+      composer.textContent = text;
+      dispatchComposerInput(composer, text);
+    }
   }
 
   function pressEnterToSend(composer) {
@@ -1106,6 +1176,50 @@
     composer.dispatchEvent(new KeyboardEvent("keyup", eventOptions));
   }
 
+  async function waitForSendButton(timeoutMs = 2500) {
+    const startedAt = Date.now();
+
+    while (Date.now() - startedAt <= timeoutMs) {
+      const sendButton = findSendButton();
+      if (sendButton && !sendButton.disabled && sendButton.getAttribute("aria-disabled") !== "true") {
+        return sendButton;
+      }
+
+      await wait(80);
+    }
+
+    return null;
+  }
+
+  async function waitForComposerText(composer, expectedText, timeoutMs = 1200) {
+    const expected = String(expectedText || "").trim();
+    const startedAt = Date.now();
+
+    while (Date.now() - startedAt <= timeoutMs) {
+      if (getComposerText(composer) === expected) {
+        return true;
+      }
+
+      await wait(50);
+    }
+
+    return false;
+  }
+
+  async function waitForComposerToClear(composer, timeoutMs = 2500) {
+    const startedAt = Date.now();
+
+    while (Date.now() - startedAt <= timeoutMs) {
+      if (!getComposerText(composer)) {
+        return true;
+      }
+
+      await wait(80);
+    }
+
+    return false;
+  }
+
   async function sendReply(replyText) {
     const composer = findComposer();
     if (!composer) {
@@ -1118,17 +1232,19 @@
 
     setComposerText(composer, replyText);
 
-    await wait(60);
+    if (!(await waitForComposerText(composer, replyText))) {
+      throw new Error("O WhatsApp nao aceitou o texto no campo de mensagem.");
+    }
 
-    pressEnterToSend(composer);
-    await wait(120);
+    const sendButton = await waitForSendButton();
+    if (sendButton) {
+      sendButton.click();
+    } else {
+      pressEnterToSend(composer);
+    }
 
-    if (composer.innerText.trim() === replyText.trim()) {
-      const sendButton = findSendButton();
-      if (sendButton) {
-        sendButton.click();
-        await wait(120);
-      }
+    if (!(await waitForComposerToClear(composer))) {
+      throw new Error("O WhatsApp nao confirmou o envio; a mensagem continuou na caixa.");
     }
   }
 

@@ -64,5 +64,5 @@ O script tem um botao flutuante `WA ON` ou `WA OFF` para abrir e fechar o painel
 ## Observacao
 
 - O WhatsApp Web muda o DOM com certa frequencia. Se o campo de envio ou a leitura das mensagens parar de funcionar, os seletores do script podem precisar de ajuste.
-- O painel foi validado carregando no WhatsApp Web logado em 14 de maio de 2026.
-- O envio real foi validado no grupo `teste`, incluindo o botao `Enviar teste`.
+- O painel foi validado carregando no WhatsApp Web logado em 15 de maio de 2026.
+- O envio real foi validado no grupo `teste`, incluindo a API interna de teste e o botao `Enviar teste`.
