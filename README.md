@@ -25,6 +25,7 @@ O script tem um botao flutuante `WA ON` ou `WA OFF` para abrir e fechar o painel
 1. Entre no grupo ou conversa desejada.
 2. Abra o popup `WA Trigger` no canto superior direito.
 3. No painel:
+   - se quiser ignorar filtro de nomes, ligue `Qualquer contato`
    - clique em `Ler contatos do chat`
    - marque os contatos detectados que podem disparar a resposta
    - se quiser, adicione numeros ou nomes manualmente no campo de contatos
@@ -49,6 +50,7 @@ O script tem um botao flutuante `WA ON` ou `WA OFF` para abrir e fechar o painel
 
 - Vale para o chat aberto no momento.
 - Ao trocar de conversa, o script passa a observar o novo chat.
+- A opcao `Qualquer contato` vale por conversa e ignora a lista de nomes marcados naquele chat.
 - Os contatos marcados agora ficam separados por conversa, para nao misturar nomes de chats diferentes.
 - Mensagens antigas do chat nao sao respondidas automaticamente ao abrir ou trocar de conversa.
 - O script guarda uma base do momento em que voce entrou no chat para evitar que mensagens antigas reaparecidas pelo DOM sejam disparadas de novo.
