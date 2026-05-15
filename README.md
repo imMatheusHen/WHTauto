@@ -4,7 +4,7 @@ Userscript para Tampermonkey no WhatsApp Web.
 
 Ele observa somente a conversa aberta no momento e, quando um nome ou numero permitido envia uma mensagem que bate com os gatilhos configurados, responde com apenas uma das respostas aleatorias.
 
-O script tem um botao flutuante `WA ON` ou `WA OFF` para abrir e fechar o painel a qualquer momento. O painel agora comeca recolhido para pesar menos na abertura do WhatsApp.
+O script tem um balao flutuante `WA` ou `ON` para abrir e fechar o painel a qualquer momento. Ele pode ser arrastado pela bolinha ou pelo topo do painel, e a posicao fica salva.
 
 ## Arquivo principal
 
@@ -23,7 +23,7 @@ O script tem um botao flutuante `WA ON` ou `WA OFF` para abrir e fechar o painel
 ## Como usar
 
 1. Entre no grupo ou conversa desejada.
-2. Abra o popup `WA Trigger` no canto superior direito.
+2. Abra o balao `WA Trigger` no canto esquerdo.
 3. No painel:
    - se quiser ignorar filtro de nomes, ligue `Qualquer contato`
    - se quiser filtrar por remetente, clique em `Ler contatos` e marque/adiciona nomes no campo `Contatos permitidos`
@@ -51,6 +51,7 @@ O script tem um botao flutuante `WA ON` ou `WA OFF` para abrir e fechar o painel
 - A opcao `Qualquer contato` ignora a lista de nomes permitidos.
 - Mensagens antigas do chat nao sao respondidas automaticamente ao abrir ou trocar de conversa.
 - Ao ativar a automacao, o script marca as mensagens atuais como ja vistas para evitar resposta retroativa.
+- Em respostas do WhatsApp, o texto da mensagem citada e ignorado para evitar gatilho falso.
 - Mensagens de sistema sao ignoradas.
 - O painel mostra contatos detectados no chat para facilitar marcar quem pode disparar resposta.
 - Gatilhos e respostas usam campos simples de texto, um item por linha.

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WhatsApp Current Chat Trigger
 // @namespace    https://github.com/openai/codex
-// @version      0.6.0
+// @version      0.6.1
 // @description  Replies in the current WhatsApp chat when watched senders post trigger messages.
 // @match        https://web.whatsapp.com/*
 // @grant        GM_getValue
@@ -24,6 +24,22 @@
   const MAX_SEEN_IDS = 500;
   const MESSAGE_TAIL_SIZE = 10;
   const CHAT_OPEN_GRACE_MS = 120000;
+  const QUOTED_MESSAGE_SELECTOR = [
+    '[data-testid="quoted-message"]',
+    '[data-testid="quoted-msg"]',
+    '[data-testid*="quote"]',
+    '[data-testid*="quoted"]',
+    '[aria-label*="Mensagem citada"]',
+    '[aria-label*="mensagem citada"]',
+    '[aria-label*="Responder a"]',
+    '[aria-label*="responder a"]',
+    '[aria-label*="Quoted"]',
+    '[aria-label*="quoted"]',
+    '[aria-label*="citada"]',
+    '[aria-label*="Citada"]',
+    '[aria-label*="respondida"]',
+    '[aria-label*="Respondida"]',
+  ].join(", ");
 
   const DEFAULT_CONFIG = {
     active: false,
@@ -42,6 +58,7 @@
     blockWhileTyping: true,
     singlePendingReply: true,
     debug: true,
+    panelPosition: null,
   };
 
   const state = {
@@ -63,6 +80,7 @@
     replyHistory: [],
     lastReplyBySender: new Map(),
     lastTriggerBySignature: new Map(),
+    dragSuppressClickUntil: 0,
   };
 
   const storage = {
@@ -129,7 +147,22 @@
       blockWhileTyping: config.blockWhileTyping !== false,
       singlePendingReply: config.singlePendingReply !== false,
       debug: config.debug !== false,
+      panelPosition: normalizePanelPosition(config.panelPosition),
     };
+  }
+
+  function normalizePanelPosition(position) {
+    if (!position || typeof position !== "object") {
+      return null;
+    }
+
+    const left = Number(position.left);
+    const top = Number(position.top);
+    if (!Number.isFinite(left) || !Number.isFinite(top)) {
+      return null;
+    }
+
+    return { left: Math.max(0, left), top: Math.max(0, top) };
   }
 
   function saveConfig(nextConfig, options = {}) {
@@ -324,10 +357,48 @@
     return lines.join("\n").trim();
   }
 
+  function isInsideQuotedMessage(textNode, messageNode) {
+    const quotedNode = textNode.closest?.(QUOTED_MESSAGE_SELECTOR);
+    return Boolean(quotedNode && quotedNode !== messageNode && messageNode.contains(quotedNode));
+  }
+
+  function closestWithin(element, root, predicate) {
+    let current = element;
+    while (current && current !== root) {
+      if (predicate(current)) {
+        return current;
+      }
+      current = current.parentElement;
+    }
+
+    return null;
+  }
+
+  function isInsideMessageBody(textNode, messageNode) {
+    return Boolean(
+      closestWithin(textNode, messageNode, (element) => element.classList?.contains("_amk6"))
+    );
+  }
+
+  function getFallbackMessageText(node) {
+    const clone = node.cloneNode(true);
+    for (const quotedNode of clone.querySelectorAll(QUOTED_MESSAGE_SELECTOR)) {
+      quotedNode.remove();
+    }
+
+    const body = clone.querySelector("._amk6");
+    const copyable = clone.querySelector(".copyable-text");
+    return body?.textContent || copyable?.textContent || clone.textContent || "";
+  }
+
   function getMessageText(node, senderName) {
-    const textNodes = Array.from(
+    let textNodes = Array.from(
       node.querySelectorAll('[data-testid="msg-text"], [data-testid="selectable-text"], .selectable-text')
-    ).filter((textNode) => textNode instanceof HTMLElement);
+    ).filter((textNode) => textNode instanceof HTMLElement && !isInsideQuotedMessage(textNode, node));
+    const bodyTextNodes = textNodes.filter((textNode) => isInsideMessageBody(textNode, node));
+    if (bodyTextNodes.length) {
+      textNodes = bodyTextNodes;
+    }
 
     const parts = [];
     for (const textNode of textNodes) {
@@ -341,8 +412,7 @@
       return cleanMessageText([...new Set(parts)].join("\n"), senderName);
     }
 
-    const copyable = node.querySelector(".copyable-text");
-    return cleanMessageText(copyable?.innerText || node.innerText || "", senderName);
+    return cleanMessageText(getFallbackMessageText(node), senderName);
   }
 
   function parseMessageNode(node) {
@@ -893,15 +963,122 @@
     log("Observador conectado.");
   }
 
+  function clampPanelPosition(left, top) {
+    const panel = state.panel;
+    if (!panel) {
+      return { left: 24, top: Math.max(8, window.innerHeight - 170) };
+    }
+
+    const rect = panel.getBoundingClientRect();
+    const maxLeft = Math.max(8, window.innerWidth - rect.width - 8);
+    const maxTop = Math.max(8, window.innerHeight - rect.height - 8);
+
+    return {
+      left: Math.min(Math.max(8, left), maxLeft),
+      top: Math.min(Math.max(8, top), maxTop),
+    };
+  }
+
+  function applyPanelPosition() {
+    if (!state.panel) {
+      return;
+    }
+
+    if (!state.config.panelPosition) {
+      state.panel.style.left = "";
+      state.panel.style.top = "";
+      state.panel.style.right = "";
+      state.panel.style.bottom = "";
+      return;
+    }
+
+    const position = clampPanelPosition(state.config.panelPosition.left, state.config.panelPosition.top);
+    state.panel.style.left = `${position.left}px`;
+    state.panel.style.top = `${position.top}px`;
+    state.panel.style.right = "auto";
+    state.panel.style.bottom = "auto";
+  }
+
+  function savePanelPosition(left, top) {
+    const panelPosition = clampPanelPosition(left, top);
+    state.config = normalizeConfig({ ...state.config, panelPosition });
+    storage.set(STORAGE_KEY, state.config);
+    applyPanelPosition();
+  }
+
+  function setupPanelDrag() {
+    const header = state.panel?.querySelector("header");
+    for (const target of [state.ui.launcher, header]) {
+      target?.addEventListener("pointerdown", startPanelDrag);
+    }
+
+    window.addEventListener("resize", applyPanelPosition);
+  }
+
+  function startPanelDrag(event) {
+    if (event.button !== 0 || !state.panel) {
+      return;
+    }
+
+    if (event.target?.closest?.('input, textarea, select, [data-action="collapse"]')) {
+      return;
+    }
+
+    const startRect = state.panel.getBoundingClientRect();
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const offsetX = startX - startRect.left;
+    const offsetY = startY - startRect.top;
+    let moved = false;
+
+    event.preventDefault();
+    event.currentTarget?.setPointerCapture?.(event.pointerId);
+    state.panel.classList.add("is-dragging");
+
+    const move = (moveEvent) => {
+      const deltaX = Math.abs(moveEvent.clientX - startX);
+      const deltaY = Math.abs(moveEvent.clientY - startY);
+      if (deltaX > 4 || deltaY > 4) {
+        moved = true;
+      }
+
+      if (!moved) {
+        return;
+      }
+
+      const position = clampPanelPosition(moveEvent.clientX - offsetX, moveEvent.clientY - offsetY);
+      state.panel.style.left = `${position.left}px`;
+      state.panel.style.top = `${position.top}px`;
+      state.panel.style.right = "auto";
+      state.panel.style.bottom = "auto";
+    };
+
+    const stop = (upEvent) => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", stop);
+      state.panel.classList.remove("is-dragging");
+      event.currentTarget?.releasePointerCapture?.(event.pointerId);
+
+      if (moved) {
+        state.dragSuppressClickUntil = Date.now() + 300;
+        savePanelPosition(upEvent.clientX - offsetX, upEvent.clientY - offsetY);
+      }
+    };
+
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", stop, { once: true });
+  }
+
   function buildPanel() {
     const panel = document.createElement("div");
     panel.id = PANEL_ID;
     panel.className = "is-collapsed";
     panel.innerHTML = `
-      <button type="button" class="wa-trigger-launcher" data-action="toggle-panel">WA OFF</button>
+      <button type="button" class="wa-trigger-launcher" data-action="toggle-panel" title="WA Trigger - arraste para mover">WA</button>
       <section class="wa-trigger-card">
         <header>
           <strong>WA Trigger</strong>
+          <span>arraste aqui</span>
           <button type="button" data-action="collapse">x</button>
         </header>
         <main>
@@ -945,12 +1122,12 @@
     style.textContent = `
       #${PANEL_ID} {
         position: fixed;
-        right: 18px;
-        bottom: 18px;
+        left: 24px;
+        bottom: 112px;
         z-index: 999999;
         display: flex;
         flex-direction: column;
-        align-items: flex-end;
+        align-items: flex-start;
         gap: 10px;
         font-family: Arial, sans-serif;
         color: #eefbf4;
@@ -966,17 +1143,45 @@
         padding: 8px 10px;
       }
       #${PANEL_ID} .wa-trigger-launcher {
-        min-width: 74px;
-        height: 42px;
+        width: 64px;
+        min-width: 64px;
+        height: 64px;
+        display: grid;
+        place-items: center;
         border-radius: 999px;
-        box-shadow: 0 12px 28px rgba(0,0,0,.28);
+        background: radial-gradient(circle at 30% 25%, #d7ffe8 0 12%, #25d366 38%, #128c7e 100%);
+        color: #062414;
+        letter-spacing: .04em;
+        font-size: 16px;
+        box-shadow: 0 16px 34px rgba(0,0,0,.3), inset 0 1px 0 rgba(255,255,255,.45);
+        position: relative;
+        touch-action: none;
+        cursor: grab;
+        transition: transform .16s ease, box-shadow .16s ease, filter .16s ease;
+      }
+      #${PANEL_ID} .wa-trigger-launcher:hover {
+        transform: translateY(-2px);
+        filter: saturate(1.08);
+        box-shadow: 0 20px 40px rgba(0,0,0,.34), inset 0 1px 0 rgba(255,255,255,.5);
+      }
+      #${PANEL_ID} .wa-trigger-launcher::after {
+        content: "";
+        position: absolute;
+        left: 11px;
+        bottom: 2px;
+        width: 18px;
+        height: 18px;
+        background: #128c7e;
+        border-bottom-left-radius: 18px;
+        transform: rotate(-28deg);
+        z-index: -1;
       }
       #${PANEL_ID} .wa-trigger-launcher[data-active="false"] {
-        background: #a7b0b6;
+        background: radial-gradient(circle at 30% 25%, #f7fbfc 0 12%, #bcc8ce 40%, #7d8a91 100%);
         color: #111b21;
       }
       #${PANEL_ID} .wa-trigger-card {
-        width: 360px;
+        width: min(360px, calc(100vw - 24px));
         max-height: calc(100vh - 90px);
         overflow: auto;
         border: 1px solid rgba(37,211,102,.35);
@@ -988,8 +1193,27 @@
         display: flex;
         justify-content: space-between;
         align-items: center;
+        gap: 8px;
         padding: 10px 12px;
         border-bottom: 1px solid rgba(255,255,255,.08);
+        cursor: grab;
+        touch-action: none;
+      }
+      #${PANEL_ID} header span {
+        flex: 1;
+        color: #7fb79a;
+        font-size: 11px;
+        text-align: right;
+        user-select: none;
+      }
+      #${PANEL_ID}.is-dragging,
+      #${PANEL_ID}.is-dragging * {
+        cursor: grabbing !important;
+        user-select: none;
+      }
+      #${PANEL_ID}.is-dragging .wa-trigger-launcher {
+        transform: none;
+        filter: none;
       }
       #${PANEL_ID} main {
         display: grid;
@@ -1092,6 +1316,8 @@
     panel.addEventListener("input", handlePanelInput);
     panel.addEventListener("change", handlePanelInput);
     panel.addEventListener("click", handlePanelClick);
+    setupPanelDrag();
+    applyPanelPosition();
   }
 
   function isPanelOpen() {
@@ -1116,6 +1342,7 @@
       blockWhileTyping: Boolean(state.ui.blockWhileTyping?.checked),
       singlePendingReply: Boolean(state.ui.singlePendingReply?.checked),
       debug: Boolean(state.ui.debug?.checked),
+      panelPosition: state.config.panelPosition,
     };
   }
 
@@ -1162,10 +1389,15 @@
       return;
     }
 
+    if (Date.now() < state.dragSuppressClickUntil) {
+      return;
+    }
+
     const action = button.dataset.action;
 
     if (action === "toggle-panel") {
       state.panel.classList.toggle("is-collapsed");
+      applyPanelPosition();
       if (isPanelOpen()) {
         scanMessages({ force: true });
       }
@@ -1309,7 +1541,10 @@
 
     if (state.ui.launcher) {
       state.ui.launcher.dataset.active = state.config.active ? "true" : "false";
-      state.ui.launcher.textContent = state.config.active ? "WA ON" : "WA OFF";
+      state.ui.launcher.textContent = state.config.active ? "ON" : "WA";
+      state.ui.launcher.title = state.config.active
+        ? "WA Trigger ativo - arraste para mover"
+        : "WA Trigger pausado - arraste para mover";
     }
   }
 
