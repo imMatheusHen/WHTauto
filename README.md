@@ -26,11 +26,9 @@ O script tem um botao flutuante `WA ON` ou `WA OFF` para abrir e fechar o painel
 2. Abra o popup `WA Trigger` no canto superior direito.
 3. No painel:
    - se quiser ignorar filtro de nomes, ligue `Qualquer contato`
-   - clique em `Ler contatos do chat`
-   - marque os contatos detectados que podem disparar a resposta
-   - se quiser, adicione numeros ou nomes manualmente no campo de contatos
-   - adicione gatilhos com `+ Gatilho`
-   - adicione respostas com `+ Resposta`
+   - se quiser filtrar por remetente, clique em `Ler contatos` e marque/adiciona nomes no campo `Contatos permitidos`
+   - escreva um gatilho por linha em `Gatilhos`
+   - escreva uma resposta por linha em `Respostas`
 4. Ajuste as protecoes:
    - `Cooldown geral (s)`: trava global entre respostas
    - `Cooldown contato (s)`: evita responder o mesmo contato muitas vezes seguidas
@@ -43,21 +41,19 @@ O script tem um botao flutuante `WA ON` ou `WA OFF` para abrir e fechar o painel
    - `Uma resposta pendente por vez`: impede varios envios simultaneos
 6. As alteracoes sao salvas automaticamente.
 7. Ligue `Ativar automacao`.
-8. Use `Resetar` se quiser limpar tudo: contatos marcados, contatos detectados e cache interno dos chats.
+8. Use `Reset memoria` se quiser limpar mensagens vistas, cooldowns e contatos detectados.
 9. Use `Enviar teste` para mandar uma mensagem de prova no chat aberto usando a primeira resposta configurada.
 
 ## Comportamento
 
 - Vale para o chat aberto no momento.
 - Ao trocar de conversa, o script passa a observar o novo chat.
-- A opcao `Qualquer contato` vale por conversa e ignora a lista de nomes marcados naquele chat.
-- Os contatos marcados agora ficam separados por conversa, para nao misturar nomes de chats diferentes.
+- A opcao `Qualquer contato` ignora a lista de nomes permitidos.
 - Mensagens antigas do chat nao sao respondidas automaticamente ao abrir ou trocar de conversa.
-- O script guarda uma base do momento em que voce entrou no chat para evitar que mensagens antigas reaparecidas pelo DOM sejam disparadas de novo.
+- Ao ativar a automacao, o script marca as mensagens atuais como ja vistas para evitar resposta retroativa.
 - Mensagens de sistema sao ignoradas.
 - O painel mostra contatos detectados no chat para facilitar marcar quem pode disparar resposta.
-- O botao `Resetar` limpa a memoria interna completa do script, inclusive contatos detectados e contatos marcados.
-- Gatilhos e respostas usam uma lista visual com botoes `+` e `-`.
+- Gatilhos e respostas usam campos simples de texto, um item por linha.
 - Quando um trigger bate, apenas uma resposta aleatoria e escolhida por vez.
 - Existe protecao contra flood por cooldown global, cooldown por remetente, duplicidade e limite por janela.
 
@@ -66,3 +62,4 @@ O script tem um botao flutuante `WA ON` ou `WA OFF` para abrir e fechar o painel
 - O WhatsApp Web muda o DOM com certa frequencia. Se o campo de envio ou a leitura das mensagens parar de funcionar, os seletores do script podem precisar de ajuste.
 - O painel foi validado carregando no WhatsApp Web logado em 15 de maio de 2026.
 - O envio real foi validado no grupo `teste`, incluindo a API interna de teste e o botao `Enviar teste`.
+- O disparo automatico ainda precisa de uma mensagem recebida nova para validacao final.

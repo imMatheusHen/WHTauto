@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WhatsApp Current Chat Trigger
 // @namespace    https://github.com/openai/codex
-// @version      0.5.3
+// @version      0.6.0
 // @description  Replies in the current WhatsApp chat when watched senders post trigger messages.
 // @match        https://web.whatsapp.com/*
 // @grant        GM_getValue
@@ -12,24 +12,23 @@
 (function () {
   "use strict";
 
-  if (window.__waGroupTriggerLoaded) {
+  if (window.__waCurrentChatTriggerLoaded) {
     return;
   }
-  window.__waGroupTriggerLoaded = true;
+  window.__waCurrentChatTriggerLoaded = true;
 
-  const STORAGE_KEY = "wa-group-trigger-config";
-  const PANEL_ID = "wa-group-trigger-panel";
-  const MAX_LOG_LINES = 14;
-  const MAX_TRACKED_MESSAGES = 500;
-  const MESSAGE_TAIL_WINDOW = 6;
-  const CHAT_BASELINE_GRACE_MS = 90000;
+  const STORAGE_KEY = "wa-current-chat-trigger-config";
+  const LEGACY_STORAGE_KEY = "wa-group-trigger-config";
+  const PANEL_ID = "wa-current-chat-trigger-panel";
+  const MAX_LOG_LINES = 18;
+  const MAX_SEEN_IDS = 500;
+  const MESSAGE_TAIL_SIZE = 10;
+  const CHAT_OPEN_GRACE_MS = 120000;
 
   const DEFAULT_CONFIG = {
     active: false,
     anySender: true,
-    anySenderByChat: {},
     watchedSenders: "",
-    watchedSendersByChat: {},
     triggers: "",
     responses: "sim",
     matchMode: "contains",
@@ -45,14 +44,26 @@
     debug: true,
   };
 
-  const TIME_FIELD_KEYS = [
-    "cooldownMs",
-    "senderCooldownMs",
-    "duplicateWindowMs",
-    "replyWindowMs",
-    "randomDelayMinMs",
-    "randomDelayMaxMs",
-  ];
+  const state = {
+    config: null,
+    started: false,
+    panel: null,
+    ui: {},
+    observer: null,
+    pollTimer: null,
+    scanTimer: null,
+    autoSaveTimer: null,
+    currentChatKey: "",
+    chatOpenedAt: 0,
+    seenIds: new Set(),
+    recentSenders: [],
+    logLines: [],
+    pendingReply: false,
+    lastReplyAt: 0,
+    replyHistory: [],
+    lastReplyBySender: new Map(),
+    lastTriggerBySignature: new Map(),
+  };
 
   const storage = {
     get(key, fallbackValue) {
@@ -90,75 +101,29 @@
     },
   };
 
-  const state = {
-    config: loadConfig(),
-    runtimeStarted: false,
-    observer: null,
-    observedRoot: null,
-    scanTimer: null,
-    pollTimer: null,
-    autoSaveTimer: null,
-    lastReplyAt: 0,
-    processedMessageIds: new Set(),
-    pendingReplies: new Set(),
-    pendingTriggerSignatures: new Set(),
-    logLines: [],
-    panel: null,
-    ui: {},
-    currentChatKey: "",
-    replyHistory: [],
-    lastReplyBySender: new Map(),
-    lastTriggerBySignature: new Map(),
-    seenMessageKeyCountsByChat: new Map(),
-    chatBaselineMsByChat: new Map(),
-    recentSenders: [],
-    selfSenderNames: new Set(),
-  };
+  state.config = loadConfig();
 
   function loadConfig() {
-    const saved = storage.get(STORAGE_KEY, {});
+    const saved = storage.get(STORAGE_KEY, null) || storage.get(LEGACY_STORAGE_KEY, {});
     return normalizeConfig({ ...DEFAULT_CONFIG, ...(saved || {}) });
   }
 
-  function saveConfig(nextConfig, options = {}) {
-    const { silent = false, rerender = true } = options;
-    state.config = normalizeConfig(nextConfig);
-    storage.set(STORAGE_KEY, state.config);
-    if (rerender) {
-      renderConfig();
-    }
-    refreshStatus();
-    if (!silent) {
-      log("Configuracao salva.");
-    }
-  }
-
   function normalizeConfig(config) {
-    const cooldownMs = toPositiveNumber(config.cooldownMs, DEFAULT_CONFIG.cooldownMs);
-    const senderCooldownMs = toPositiveNumber(config.senderCooldownMs, DEFAULT_CONFIG.senderCooldownMs);
-    const duplicateWindowMs = toPositiveNumber(config.duplicateWindowMs, DEFAULT_CONFIG.duplicateWindowMs);
-    const maxRepliesPerWindow = toPositiveNumber(config.maxRepliesPerWindow, DEFAULT_CONFIG.maxRepliesPerWindow);
-    const replyWindowMs = toPositiveNumber(config.replyWindowMs, DEFAULT_CONFIG.replyWindowMs);
     const minDelay = toPositiveNumber(config.randomDelayMinMs, DEFAULT_CONFIG.randomDelayMinMs);
     const maxDelay = Math.max(minDelay, toPositiveNumber(config.randomDelayMaxMs, DEFAULT_CONFIG.randomDelayMaxMs));
-
-    const anySenderByChat = normalizeBooleanByChat(config.anySenderByChat);
-    const watchedSendersByChat = normalizeWatchedSendersByChat(config.watchedSendersByChat);
 
     return {
       active: Boolean(config.active),
       anySender: config.anySender !== false,
-      anySenderByChat,
       watchedSenders: String(config.watchedSenders || "").trim(),
-      watchedSendersByChat,
       triggers: String(config.triggers || "").trim(),
       responses: String(config.responses || "").trim(),
       matchMode: config.matchMode === "exact" ? "exact" : "contains",
-      cooldownMs,
-      senderCooldownMs,
-      duplicateWindowMs,
-      maxRepliesPerWindow,
-      replyWindowMs,
+      cooldownMs: toPositiveNumber(config.cooldownMs, DEFAULT_CONFIG.cooldownMs),
+      senderCooldownMs: toPositiveNumber(config.senderCooldownMs, DEFAULT_CONFIG.senderCooldownMs),
+      duplicateWindowMs: toPositiveNumber(config.duplicateWindowMs, DEFAULT_CONFIG.duplicateWindowMs),
+      maxRepliesPerWindow: toPositiveNumber(config.maxRepliesPerWindow, DEFAULT_CONFIG.maxRepliesPerWindow),
+      replyWindowMs: toPositiveNumber(config.replyWindowMs, DEFAULT_CONFIG.replyWindowMs),
       randomDelayMinMs: minDelay,
       randomDelayMaxMs: maxDelay,
       blockWhileTyping: config.blockWhileTyping !== false,
@@ -167,52 +132,31 @@
     };
   }
 
-  function normalizeBooleanByChat(rawValue) {
-    if (!rawValue || typeof rawValue !== "object") {
-      return {};
+  function saveConfig(nextConfig, options = {}) {
+    const previousActive = state.config.active;
+    state.config = normalizeConfig(nextConfig);
+    storage.set(STORAGE_KEY, state.config);
+
+    if (options.render !== false) {
+      renderConfig();
     }
 
-    const normalizedEntries = [];
-
-    for (const [chatKey, rawEnabled] of Object.entries(rawValue)) {
-      const normalizedChatKey = normalizeText(chatKey);
-      if (!normalizedChatKey) {
-        continue;
-      }
-
-      normalizedEntries.push([normalizedChatKey, rawEnabled !== false]);
+    if (!previousActive && state.config.active) {
+      syncCurrentChat(true);
+      attachObserver();
+      scheduleScan(150);
     }
 
-    return Object.fromEntries(normalizedEntries);
-  }
+    refreshStatus();
 
-  function normalizeWatchedSendersByChat(rawValue) {
-    if (!rawValue || typeof rawValue !== "object") {
-      return {};
+    if (!options.silent) {
+      log("Configuracao salva.");
     }
-
-    const entries = Object.entries(rawValue);
-    const normalizedEntries = [];
-
-    for (const [chatKey, rawSenders] of entries) {
-      const normalizedChatKey = normalizeText(chatKey);
-      const normalizedSenders = listToConfigString(parseMultilineList(rawSenders));
-      if (!normalizedChatKey || !normalizedSenders) {
-        continue;
-      }
-
-      normalizedEntries.push([normalizedChatKey, normalizedSenders]);
-    }
-
-    return Object.fromEntries(normalizedEntries);
   }
 
   function toPositiveNumber(value, fallbackValue) {
     const parsed = Number(value);
-    if (!Number.isFinite(parsed) || parsed < 0) {
-      return fallbackValue;
-    }
-    return parsed;
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallbackValue;
   }
 
   function msToSeconds(value) {
@@ -221,10 +165,39 @@
 
   function secondsToMs(value, fallbackValue) {
     const parsed = Number(value);
-    if (!Number.isFinite(parsed) || parsed < 0) {
-      return fallbackValue;
-    }
-    return Math.round(parsed * 1000);
+    return Number.isFinite(parsed) && parsed >= 0 ? Math.round(parsed * 1000) : fallbackValue;
+  }
+
+  function parseLines(rawText) {
+    return String(rawText || "")
+      .split(/\r?\n/)
+      .map((value) => value.trim())
+      .filter((value) => value && !value.startsWith("#"));
+  }
+
+  function listToText(values) {
+    return values.map((value) => String(value || "").trim()).filter(Boolean).join("\n");
+  }
+
+  function normalizeText(value) {
+    return String(value || "")
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .toLowerCase();
+  }
+
+  function digitsOnly(value) {
+    return String(value || "").replace(/\D+/g, "");
+  }
+
+  function senderKey(value) {
+    return digitsOnly(value) || normalizeText(value);
+  }
+
+  function wait(ms) {
+    return new Promise((resolve) => window.setTimeout(resolve, ms));
   }
 
   function log(message, force = false) {
@@ -246,206 +219,271 @@
     console.debug("[WA Trigger]", message);
   }
 
-  function parseMultilineList(rawText) {
-    return String(rawText || "")
+  function getCurrentChatTitle() {
+    const selectors = [
+      '#main header [data-testid="conversation-info-header-chat-title"]',
+      '#main header span[title]',
+      '#main header h1 span[dir="auto"]',
+      "#main header h1 span",
+    ];
+
+    for (const selector of selectors) {
+      const node = document.querySelector(selector);
+      const text = node?.getAttribute?.("title") || node?.textContent;
+      if (text && text.trim()) {
+        return text.trim();
+      }
+    }
+
+    return "";
+  }
+
+  function getCurrentChatKey() {
+    return normalizeText(getCurrentChatTitle());
+  }
+
+  function getMessagesRoot() {
+    return (
+      document.querySelector('#main [data-testid="conversation-panel-messages"]') ||
+      document.querySelector("#main")
+    );
+  }
+
+  function getMessageNodes(limit = 80) {
+    const root = getMessagesRoot();
+    if (!root) {
+      return [];
+    }
+
+    const seen = new Set();
+    const nodes = [];
+
+    for (const node of root.querySelectorAll("[data-id]")) {
+      if (!(node instanceof HTMLElement)) {
+        continue;
+      }
+
+      const id = node.getAttribute("data-id");
+      if (!id || seen.has(id)) {
+        continue;
+      }
+
+      if (!node.querySelector("[data-pre-plain-text]") || !node.querySelector(".message-in, .message-out")) {
+        continue;
+      }
+
+      seen.add(id);
+      nodes.push(node);
+    }
+
+    return nodes.slice(-limit);
+  }
+
+  function parseSender(metaText) {
+    const match = String(metaText || "").match(/\]\s(.+?):\s*$/);
+    return match ? match[1].trim() : "";
+  }
+
+  function parseTimestamp(metaText) {
+    const match = String(metaText || "").match(/\[(\d{1,2}):(\d{2})(?:,\s*(\d{1,2})\/(\d{1,2})\/(\d{2,4}))?\]/);
+    if (!match) {
+      return 0;
+    }
+
+    const now = new Date();
+    const year = match[5] ? Number(match[5]) : now.getFullYear();
+    const fullYear = year < 100 ? 2000 + year : year;
+    const date = new Date(
+      fullYear,
+      match[4] ? Number(match[4]) - 1 : now.getMonth(),
+      match[3] ? Number(match[3]) : now.getDate(),
+      Number(match[1]),
+      Number(match[2]),
+      0,
+      0
+    );
+
+    const timestamp = date.getTime();
+    return Number.isFinite(timestamp) ? timestamp : 0;
+  }
+
+  function cleanMessageText(rawText, senderName) {
+    const lines = String(rawText || "")
       .split(/\r?\n/)
-      .map((value) => value.trim())
-      .filter((value) => value && !value.startsWith("#"));
-  }
+      .map((line) => line.trim())
+      .filter(Boolean);
 
-  function listToConfigString(values) {
-    return values.map((value) => String(value || "").trim()).filter(Boolean).join("\n");
-  }
-
-  function normalizeText(text) {
-    return String(text || "")
-      .normalize("NFD")
-      .replace(/[\u0300-\u036f]/g, "")
-      .replace(/\s+/g, " ")
-      .trim()
-      .toLowerCase();
-  }
-
-  function digitsOnly(text) {
-    return String(text || "").replace(/\D+/g, "");
-  }
-
-  function senderRuleKey(text) {
-    const digits = digitsOnly(text);
-    return digits || normalizeText(text);
-  }
-
-  function getWatchedSendersForChat(chatKey = state.currentChatKey) {
-    const normalizedChatKey = normalizeText(chatKey);
-    if (!normalizedChatKey) {
-      return String(state.config.watchedSenders || "").trim();
+    if (senderName && normalizeText(lines[0]) === normalizeText(senderName)) {
+      lines.shift();
     }
 
-    return String(state.config.watchedSendersByChat?.[normalizedChatKey] || "").trim();
-  }
-
-  function getWatchedSenderRulesForChat(chatKey = state.currentChatKey) {
-    return parseMultilineList(getWatchedSendersForChat(chatKey));
-  }
-
-  function getAnySenderForChat(chatKey = state.currentChatKey) {
-    const normalizedChatKey = normalizeText(chatKey);
-    if (!normalizedChatKey) {
-      return state.config.anySender !== false;
+    while (lines.length && /^\d{1,2}:\d{2}$/.test(lines[lines.length - 1])) {
+      lines.pop();
     }
 
-    if (Object.prototype.hasOwnProperty.call(state.config.anySenderByChat || {}, normalizedChatKey)) {
-      return state.config.anySenderByChat[normalizedChatKey] !== false;
-    }
-
-    return getWatchedSenderRulesForChat(chatKey).length === 0 ? state.config.anySender !== false : false;
+    return lines.join("\n").trim();
   }
 
-  function applyWatchedSendersToConfig(configLike, rawText, chatKey = state.currentChatKey) {
-    const normalizedChatKey = normalizeText(chatKey);
-    const normalizedText = listToConfigString(parseMultilineList(rawText));
-    const watchedSendersByChat = {
-      ...(configLike.watchedSendersByChat || {}),
-    };
+  function getMessageText(node, senderName) {
+    const textNodes = Array.from(
+      node.querySelectorAll('[data-testid="msg-text"], [data-testid="selectable-text"], .selectable-text')
+    ).filter((textNode) => textNode instanceof HTMLElement);
 
-    if (normalizedChatKey) {
-      if (normalizedText) {
-        watchedSendersByChat[normalizedChatKey] = normalizedText;
-      } else {
-        delete watchedSendersByChat[normalizedChatKey];
+    const parts = [];
+    for (const textNode of textNodes) {
+      const nestedDuplicate = textNodes.some((other) => other !== textNode && textNode.contains(other));
+      if (!nestedDuplicate && textNode.innerText?.trim()) {
+        parts.push(textNode.innerText.trim());
       }
     }
 
-    return {
-      ...configLike,
-      watchedSenders: normalizedText,
-      watchedSendersByChat,
-    };
-  }
-
-  function applyAnySenderToConfig(configLike, enabled, chatKey = state.currentChatKey) {
-    const normalizedChatKey = normalizeText(chatKey);
-    const anySenderByChat = {
-      ...(configLike.anySenderByChat || {}),
-    };
-
-    if (normalizedChatKey) {
-      anySenderByChat[normalizedChatKey] = enabled !== false;
+    if (parts.length) {
+      return cleanMessageText([...new Set(parts)].join("\n"), senderName);
     }
 
-    return {
-      ...configLike,
-      anySender: enabled !== false,
-      anySenderByChat,
-    };
+    const copyable = node.querySelector(".copyable-text");
+    return cleanMessageText(copyable?.innerText || node.innerText || "", senderName);
   }
 
-  function renderCurrentChatSenders() {
-    if (!state.panel) {
+  function parseMessageNode(node) {
+    const id = node.getAttribute("data-id") || "";
+    const metaNode = node.querySelector("[data-pre-plain-text]");
+    const metaText = metaNode?.getAttribute("data-pre-plain-text") || "";
+    const sender = parseSender(metaText);
+    const text = getMessageText(node, sender);
+    const incoming = Boolean(node.querySelector(".message-in"));
+    const outgoing = Boolean(node.querySelector(".message-out"));
+    const timestampMs = parseTimestamp(metaText);
+
+    if (!id || !sender || !text || (!incoming && !outgoing)) {
+      return null;
+    }
+
+    return { id, sender, text, metaText, incoming, outgoing, timestampMs };
+  }
+
+  function collectMessages(limit = 80) {
+    return getMessageNodes(limit)
+      .map(parseMessageNode)
+      .filter(Boolean);
+  }
+
+  function rememberSeen(id) {
+    if (!id) {
       return;
     }
 
-    if (state.ui.anySender) {
-      state.ui.anySender.checked = getAnySenderForChat();
-    }
-
-    if (state.ui.watchedSenders) {
-      state.ui.watchedSenders.value = getWatchedSendersForChat();
-    }
-
-    updateSenderFilterUI();
-    renderSenderSuggestions();
-  }
-
-  function updateSenderFilterUI() {
-    if (!state.panel) {
+    state.seenIds.add(id);
+    if (state.seenIds.size <= MAX_SEEN_IDS) {
       return;
     }
 
-    const anySenderEnabled = getAnySenderForChat();
-    const disabled = anySenderEnabled;
+    const first = state.seenIds.values().next();
+    if (!first.done) {
+      state.seenIds.delete(first.value);
+    }
+  }
 
-    if (state.ui.watchedSenders) {
-      state.ui.watchedSenders.disabled = disabled;
-      state.ui.watchedSenders.placeholder = anySenderEnabled ? "Qualquer contato do chat pode disparar" : "Opcional: um por linha";
+  function rememberSender(senderName) {
+    const sender = String(senderName || "").trim();
+    if (!sender) {
+      return;
     }
 
-    for (const button of [
-      state.ui.loadSendersButton,
-      state.ui.selectAllSendersButton,
-      state.ui.clearSendersButton,
-    ]) {
-      if (button) {
-        button.disabled = disabled;
-      }
-    }
+    const key = senderKey(sender);
+    state.recentSenders = [sender, ...state.recentSenders.filter((item) => senderKey(item) !== key)].slice(0, 20);
+    renderSenderChips();
+  }
 
-    if (state.ui.senderChips) {
-      state.ui.senderChips.classList.toggle("is-disabled", disabled);
-      for (const input of state.ui.senderChips.querySelectorAll("input")) {
-        input.disabled = disabled;
+  function seedCurrentMessages() {
+    state.seenIds.clear();
+
+    for (const message of collectMessages()) {
+      rememberSeen(message.id);
+      if (message.incoming) {
+        rememberSender(message.sender);
       }
     }
   }
 
-  function isSelfLikeSenderName(senderName) {
-    const normalized = normalizeText(senderName);
-    return ["voce", "você", "eu", "you", "me"].includes(normalized);
-  }
+  function syncCurrentChat(force = false) {
+    const nextChatKey = getCurrentChatKey();
+    if (!nextChatKey) {
+      return false;
+    }
 
-  function senderMatches(senderName) {
-    if (getAnySenderForChat()) {
+    if (!force && nextChatKey === state.currentChatKey) {
       return true;
     }
 
-    const rules = getWatchedSenderRulesForChat();
+    state.currentChatKey = nextChatKey;
+    state.chatOpenedAt = Date.now();
+    state.recentSenders = [];
+    state.pendingReply = false;
+    seedCurrentMessages();
+    refreshStatus();
+    log(`Chat sincronizado: ${getCurrentChatTitle()}. Mensagens atuais foram marcadas como ja vistas.`, true);
+    return true;
+  }
+
+  function isFreshMessage(message, index, messages) {
+    if (index < Math.max(0, messages.length - MESSAGE_TAIL_SIZE)) {
+      return false;
+    }
+
+    if (!message.timestampMs || !state.chatOpenedAt) {
+      return true;
+    }
+
+    return message.timestampMs + CHAT_OPEN_GRACE_MS >= state.chatOpenedAt;
+  }
+
+  function senderMatches(senderName) {
+    if (state.config.anySender) {
+      return true;
+    }
+
+    const rules = parseLines(state.config.watchedSenders);
     if (!rules.length) {
       return false;
     }
 
-    const senderNormalized = normalizeText(senderName);
+    const normalizedSender = normalizeText(senderName);
     const senderDigits = digitsOnly(senderName);
 
     return rules.some((rule) => {
       const normalizedRule = normalizeText(rule);
-      const digitsRule = digitsOnly(rule);
+      const ruleDigits = digitsOnly(rule);
 
-      if (digitsRule) {
-        return senderDigits === digitsRule || senderDigits.endsWith(digitsRule) || digitsRule.endsWith(senderDigits);
+      if (ruleDigits) {
+        return senderDigits === ruleDigits || senderDigits.endsWith(ruleDigits) || ruleDigits.endsWith(senderDigits);
       }
 
       return (
-        senderNormalized === normalizedRule ||
-        senderNormalized.includes(normalizedRule) ||
-        normalizedRule.includes(senderNormalized)
+        normalizedSender === normalizedRule ||
+        normalizedSender.includes(normalizedRule) ||
+        normalizedRule.includes(normalizedSender)
       );
     });
   }
 
-  function parseTriggerRule(ruleText) {
-    const trimmed = ruleText.trim();
-    if (!trimmed) {
+  function parseTrigger(ruleText) {
+    const trimmed = String(ruleText || "").trim();
+    const regexMatch = trimmed.match(/^\/(.+)\/([gimsuy]*)$/);
+    if (!regexMatch) {
+      return { type: "text", value: normalizeText(trimmed) };
+    }
+
+    try {
+      return { type: "regex", value: new RegExp(regexMatch[1], regexMatch[2]) };
+    } catch (error) {
+      log(`Regex invalida ignorada: ${trimmed}`);
       return null;
     }
-
-    const regexMatch = trimmed.match(/^\/(.+)\/([gimsuy]*)$/);
-    if (regexMatch) {
-      try {
-        return { type: "regex", value: new RegExp(regexMatch[1], regexMatch[2]) };
-      } catch (error) {
-        log(`Regex invalida ignorada: ${trimmed}`);
-        return null;
-      }
-    }
-
-    return { type: "text", value: normalizeText(trimmed) };
   }
 
   function messageMatches(messageText) {
-    const rules = parseMultilineList(state.config.triggers)
-      .map(parseTriggerRule)
-      .filter(Boolean);
-
+    const rules = parseLines(state.config.triggers).map(parseTrigger).filter(Boolean);
     if (!rules.length) {
       return false;
     }
@@ -465,595 +503,156 @@
   }
 
   function pickResponse() {
-    const responses = parseMultilineList(state.config.responses);
+    const responses = parseLines(state.config.responses);
     if (!responses.length) {
       return "";
     }
 
-    const index = Math.floor(Math.random() * responses.length);
-    return responses[index];
+    return responses[Math.floor(Math.random() * responses.length)];
   }
 
-  function getManualTestMessage() {
-    const responses = state.ui.responseList ? getListValuesFromContainer(state.ui.responseList) : parseMultilineList(state.config.responses);
-    return responses[0] || "teste wa trigger";
+  function randomDelay() {
+    const min = state.config.randomDelayMinMs;
+    const max = state.config.randomDelayMaxMs;
+    return max <= min ? min : Math.floor(min + Math.random() * (max - min));
   }
 
-  function getSenderRulesFromCurrentView() {
-    const source = state.ui.watchedSenders ? state.ui.watchedSenders.value : getWatchedSendersForChat();
-    return parseMultilineList(source);
-  }
+  function pruneProtectionState(now = Date.now()) {
+    state.replyHistory = state.replyHistory.filter((timestamp) => now - timestamp <= state.config.replyWindowMs);
 
-  function rememberRecentSender(senderName) {
-    const sender = String(senderName || "").trim();
-    if (!sender || isSelfLikeSenderName(sender)) {
-      return;
-    }
-
-    const key = senderRuleKey(sender);
-    const nextSenders = [sender];
-
-    for (const existing of state.recentSenders) {
-      if (senderRuleKey(existing) !== key) {
-        nextSenders.push(existing);
+    for (const [key, timestamp] of state.lastReplyBySender.entries()) {
+      if (now - timestamp > Math.max(state.config.senderCooldownMs, state.config.replyWindowMs)) {
+        state.lastReplyBySender.delete(key);
       }
     }
 
-    state.recentSenders = nextSenders.slice(0, 16);
-    renderSenderSuggestions();
-  }
-
-  function renderSenderSuggestions() {
-    if (!state.ui.senderChips) {
-      return;
-    }
-
-    const selectedKeys = new Set(getSenderRulesFromCurrentView().map(senderRuleKey));
-    if (!state.recentSenders.length) {
-      state.ui.senderChips.innerHTML = '<span class="wa-trigger-empty">Ainda nao achei remetentes recentes neste chat.</span>';
-      return;
-    }
-
-    state.ui.senderChips.innerHTML = "";
-    for (const sender of state.recentSenders) {
-      const label = document.createElement("label");
-      label.className = "wa-trigger-contact";
-      label.dataset.sender = sender;
-      if (selectedKeys.has(senderRuleKey(sender))) {
-        label.classList.add("is-selected");
-      }
-
-      const input = document.createElement("input");
-      input.type = "checkbox";
-      input.dataset.sender = sender;
-      input.checked = selectedKeys.has(senderRuleKey(sender));
-
-      const text = document.createElement("span");
-      text.textContent = sender;
-
-      label.appendChild(input);
-      label.appendChild(text);
-      state.ui.senderChips.appendChild(label);
-    }
-  }
-
-  function updateWatchedSendersField(lines) {
-    const nextValue = lines.join("\n");
-    if (state.ui.watchedSenders) {
-      state.ui.watchedSenders.value = nextValue;
-    }
-  }
-
-  function createListRow(kind, value, placeholder) {
-    const row = document.createElement("div");
-    row.className = "wa-trigger-list-row";
-
-    const input = document.createElement("input");
-    input.type = "text";
-    input.value = value;
-    input.placeholder = placeholder;
-    input.dataset.role = "list-value";
-    input.dataset.kind = kind;
-
-    const removeButton = document.createElement("button");
-    removeButton.type = "button";
-    removeButton.textContent = "-";
-    removeButton.dataset.action = "remove-list-row";
-    removeButton.dataset.kind = kind;
-
-    row.appendChild(input);
-    row.appendChild(removeButton);
-    return row;
-  }
-
-  function getListValuesFromContainer(container) {
-    if (!container) {
-      return [];
-    }
-
-    return Array.from(container.querySelectorAll('[data-role="list-value"]'))
-      .map((input) => input.value.trim())
-      .filter(Boolean);
-  }
-
-  function setListValuesInContainer(container, kind, values, placeholder) {
-    if (!container) {
-      return;
-    }
-
-    container.innerHTML = "";
-    const nextValues = values.length ? values : [""];
-    for (const value of nextValues) {
-      container.appendChild(createListRow(kind, value, placeholder));
-    }
-  }
-
-  function addListRow(container, kind, placeholder, value = "") {
-    if (!container) {
-      return;
-    }
-
-    container.appendChild(createListRow(kind, value, placeholder));
-    const inputs = container.querySelectorAll('[data-role="list-value"]');
-    const lastInput = inputs[inputs.length - 1];
-    lastInput?.focus();
-  }
-
-  function removeListRow(button) {
-    const row = button.closest(".wa-trigger-list-row");
-    const container = row?.parentElement;
-    row?.remove();
-
-    if (container && !container.querySelector(".wa-trigger-list-row")) {
-      const kind = button.dataset.kind || "generic";
-      const placeholder = kind === "trigger" ? "Ex: ou" : "Ex: pode enviar";
-      container.appendChild(createListRow(kind, "", placeholder));
-    }
-  }
-
-  function persistCurrentPanel(options = {}) {
-    if (!state.panel) {
-      return;
-    }
-
-    saveConfig(readConfigFromPanel(), options);
-  }
-
-  function requestAutoSave(delay = 180) {
-    window.clearTimeout(state.autoSaveTimer);
-    state.autoSaveTimer = window.setTimeout(() => {
-      persistCurrentPanel({ silent: true, rerender: false });
-    }, delay);
-  }
-
-  function toggleWatchedSender(senderName) {
-    if (state.ui.anySender?.checked) {
-      state.ui.anySender.checked = false;
-    }
-
-    const currentRules = getSenderRulesFromCurrentView();
-    const targetKey = senderRuleKey(senderName);
-    const nextRules = currentRules.filter((rule) => senderRuleKey(rule) !== targetKey);
-    const alreadySelected = nextRules.length !== currentRules.length;
-
-    if (!alreadySelected) {
-      nextRules.push(senderName);
-    }
-
-    updateWatchedSendersField(nextRules);
-    saveConfig(readConfigFromPanel());
-    log(alreadySelected ? `Remetente removido: ${senderName}` : `Remetente marcado: ${senderName}`);
-  }
-
-  function loadRecentSendersFromChat() {
-    const found = [];
-    const seen = new Set();
-
-    for (const parsed of collectParsedMessages(180)) {
-      if (!parsed || parsed.isSystem || parsed.isOutgoing || !parsed.sender) {
-        continue;
-      }
-
-      const key = senderRuleKey(parsed.sender);
-      if (seen.has(key)) {
-        continue;
-      }
-
-      seen.add(key);
-      found.push(parsed.sender);
-    }
-
-    for (const sender of collectHeaderParticipantNames()) {
-      const key = senderRuleKey(sender);
-      if (seen.has(key)) {
-        continue;
-      }
-
-      seen.add(key);
-      found.push(sender);
-    }
-
-    for (const sender of found.reverse()) {
-      rememberRecentSender(sender);
-    }
-
-    log(found.length ? `${found.length} remetentes carregados do chat atual.` : "Nenhum remetente recente encontrado.");
-  }
-
-  function selectAllRecentSenders() {
-    if (!state.recentSenders.length) {
-      log("Nenhum contato detectado para marcar.");
-      return;
-    }
-
-    if (state.ui.anySender?.checked) {
-      state.ui.anySender.checked = false;
-    }
-
-    updateWatchedSendersField([...state.recentSenders]);
-    saveConfig(readConfigFromPanel());
-    log("Todos os contatos detectados foram marcados.");
-  }
-
-  function resetRuntimeState({ keepLog = true } = {}) {
-    state.processedMessageIds.clear();
-    state.pendingReplies.clear();
-    state.pendingTriggerSignatures.clear();
-    state.replyHistory = [];
-    state.lastReplyBySender.clear();
-    state.lastTriggerBySignature.clear();
-    state.seenMessageKeyCountsByChat.clear();
-    state.chatBaselineMsByChat.clear();
-    state.recentSenders = [];
-    state.selfSenderNames.clear();
-
-    saveConfig(
-      {
-        ...state.config,
-        anySender: true,
-        anySenderByChat: {},
-        watchedSenders: "",
-        watchedSendersByChat: {},
-      },
-      { silent: true, rerender: false }
-    );
-
-    if (!keepLog) {
-      state.logLines = [];
-      if (state.ui.log) {
-        state.ui.log.textContent = "";
+    for (const [key, timestamp] of state.lastTriggerBySignature.entries()) {
+      if (now - timestamp > Math.max(state.config.duplicateWindowMs, 3000)) {
+        state.lastTriggerBySignature.delete(key);
       }
     }
+  }
 
-    syncCurrentChat(true);
-    renderCurrentChatSenders();
+  function getTriggerSignature(message) {
+    return `${senderKey(message.sender)}|${normalizeText(message.text)}`;
+  }
+
+  function getProtectionBlockReason(message) {
+    const now = Date.now();
+    pruneProtectionState(now);
+
+    if (state.config.singlePendingReply && state.pendingReply) {
+      return "Ja existe uma resposta pendente.";
+    }
+
+    if (now - state.lastReplyAt < state.config.cooldownMs) {
+      return "Cooldown geral ativo.";
+    }
+
+    const senderRule = senderKey(message.sender);
+    const lastSenderReplyAt = state.lastReplyBySender.get(senderRule) || 0;
+    if (now - lastSenderReplyAt < state.config.senderCooldownMs) {
+      return `Cooldown do remetente ${message.sender} ativo.`;
+    }
+
+    const signature = getTriggerSignature(message);
+    const lastTriggerAt = state.lastTriggerBySignature.get(signature) || 0;
+    if (now - lastTriggerAt < Math.max(state.config.duplicateWindowMs, 3000)) {
+      return "Mensagem repetida bloqueada.";
+    }
+
+    if (state.config.maxRepliesPerWindow > 0 && state.replyHistory.length >= state.config.maxRepliesPerWindow) {
+      return "Limite de respostas na janela atual atingido.";
+    }
+
+    return "";
+  }
+
+  function registerReply(message) {
+    const now = Date.now();
+    state.lastReplyAt = now;
+    state.replyHistory.push(now);
+    state.lastReplyBySender.set(senderKey(message.sender), now);
+    state.lastTriggerBySignature.set(getTriggerSignature(message), now);
+    pruneProtectionState(now);
+  }
+
+  async function maybeReply(message) {
+    if (!state.config.active || !message.incoming) {
+      return;
+    }
+
+    if (!senderMatches(message.sender) || !messageMatches(message.text)) {
+      return;
+    }
+
+    const blockReason = getProtectionBlockReason(message);
+    if (blockReason) {
+      log(`${blockReason} Ignorado: ${message.sender} -> "${message.text}"`);
+      return;
+    }
+
+    const replyText = pickResponse();
+    if (!replyText) {
+      log("Sem resposta configurada.");
+      return;
+    }
+
+    const chatKeyAtTrigger = state.currentChatKey;
+    const delay = randomDelay();
+    state.pendingReply = true;
     refreshStatus();
-    log("Reset completo feito. Contatos marcados, cache de chats e memoria interna foram limpos.", true);
-  }
+    log(`Trigger de ${message.sender}: "${message.text}". Respondendo em ${(delay / 1000).toFixed(1)}s.`, true);
 
-  function getCurrentChatTitle() {
-    const selectors = [
-      '#main header [data-testid="conversation-info-header-chat-title"]',
-      '#main header span[title]',
-      '#main header h1 span[dir="auto"]',
-      '#main header h1 span',
-    ];
+    try {
+      await wait(delay);
 
-    for (const selector of selectors) {
-      const node = document.querySelector(selector);
-      const text = node?.getAttribute?.("title") || node?.textContent;
-      if (text && text.trim()) {
-        return text.trim();
-      }
-    }
-
-    return "";
-  }
-
-  function getCurrentChatKey() {
-    const title = getCurrentChatTitle();
-    if (!title) {
-      return "";
-    }
-
-    return normalizeText(title);
-  }
-
-  function collectHeaderParticipantNames() {
-    const header = document.querySelector("#main header");
-    const currentTitle = getCurrentChatTitle();
-    const headerText = header?.innerText || "";
-    const rawTokens = headerText
-      .split(/\r?\n|,|·/)
-      .map((token) => token.trim())
-      .filter(Boolean);
-
-    const names = [];
-    const seen = new Set();
-
-    for (const token of rawTokens) {
-      const normalized = normalizeText(token);
-      if (!normalized) {
-        continue;
+      if (!chatKeyAtTrigger || chatKeyAtTrigger !== state.currentChatKey) {
+        log("Chat mudou antes do envio; resposta cancelada.", true);
+        return;
       }
 
-      if (normalized === normalizeText(currentTitle)) {
-        continue;
-      }
-
-      if (
-        normalized.startsWith("clique para") ||
-        normalized.startsWith("click to") ||
-        normalized.includes("dados do grupo") ||
-        normalized.includes("group info") ||
-        /^\d+\s+(membro|membros|member|members|participante|participantes)/i.test(token)
-      ) {
-        continue;
-      }
-
-      const key = senderRuleKey(token);
-      if (seen.has(key) || isSelfLikeSenderName(token)) {
-        continue;
-      }
-
-      seen.add(key);
-      names.push(token);
-    }
-
-    return names;
-  }
-
-  function getMessageElements() {
-    const container = document.querySelector("#main");
-    if (!container) {
-      return [];
-    }
-
-    const rawNodes = Array.from(container.querySelectorAll("[data-id], [data-pre-plain-text]"));
-    const uniqueById = new Map();
-
-    for (const node of rawNodes) {
-      const candidateNode =
-        node.closest?.("[data-id]") ||
-        (node instanceof HTMLElement && node.matches("[data-pre-plain-text]") ? node : null) ||
-        node;
-      const messageId =
-        candidateNode?.getAttribute?.("data-id") ||
-        candidateNode?.getAttribute?.("data-pre-plain-text") ||
-        node.getAttribute?.("data-pre-plain-text");
-
-      if (!candidateNode || !messageId) {
-        continue;
-      }
-
-      uniqueById.set(messageId, candidateNode);
-    }
-
-    return Array.from(uniqueById.values()).slice(-120);
-  }
-
-  function parseSender(metaText) {
-    const match = String(metaText || "").match(/\]\s(.+?):\s*$/);
-    return match ? match[1].trim() : "";
-  }
-
-  function parseMetaTimestampMs(metaText) {
-    const match = String(metaText || "").match(/\[(\d{1,2}):(\d{2})(?:,\s*(\d{1,2})\/(\d{1,2})\/(\d{2,4}))?\]/);
-    if (!match) {
-      return 0;
-    }
-
-    const now = new Date();
-    const hours = Number(match[1]);
-    const minutes = Number(match[2]);
-    const day = match[3] ? Number(match[3]) : now.getDate();
-    const monthIndex = match[4] ? Number(match[4]) - 1 : now.getMonth();
-    const rawYear = match[5] ? Number(match[5]) : now.getFullYear();
-    const year = rawYear < 100 ? 2000 + rawYear : rawYear;
-    const candidate = new Date(year, monthIndex, day, hours, minutes, 0, 0).getTime();
-
-    if (!Number.isFinite(candidate)) {
-      return 0;
-    }
-
-    return candidate;
-  }
-
-  function getMessageStableKey(message) {
-    return [
-      message.isOutgoing ? "out" : "in",
-      normalizeText(message.sender),
-      normalizeText(message.text),
-      String(message.metaText || "").trim(),
-    ].join("|");
-  }
-
-  function countMessageKeys(messages) {
-    const counts = new Map();
-    for (const message of messages) {
-      const key = getMessageStableKey(message);
-      counts.set(key, (counts.get(key) || 0) + 1);
-    }
-    return counts;
-  }
-
-  function getSeenCountsForCurrentChat() {
-    if (!state.currentChatKey) {
-      return new Map();
-    }
-
-    let counts = state.seenMessageKeyCountsByChat.get(state.currentChatKey);
-    if (!counts) {
-      counts = new Map();
-      state.seenMessageKeyCountsByChat.set(state.currentChatKey, counts);
-    }
-    return counts;
-  }
-
-  function mergeSeenCounts(counts) {
-    const seenCounts = getSeenCountsForCurrentChat();
-    for (const [key, count] of counts.entries()) {
-      seenCounts.set(key, Math.max(seenCounts.get(key) || 0, count));
+      await sendMessage(replyText);
+      registerReply(message);
+      log(`Resposta enviada: "${replyText}"`, true);
+    } catch (error) {
+      log(`Falha ao responder: ${error.message || error}`, true);
+    } finally {
+      state.pendingReply = false;
+      refreshStatus();
     }
   }
 
-  function getCurrentChatBaselineMs() {
-    return state.chatBaselineMsByChat.get(state.currentChatKey) || 0;
-  }
-
-  function isMessageAfterChatBaseline(message) {
-    const baselineMs = getCurrentChatBaselineMs();
-    if (!baselineMs || !message.timestampMs) {
-      return true;
-    }
-
-    return message.timestampMs + CHAT_BASELINE_GRACE_MS >= baselineMs;
-  }
-
-  function isNearMessageTail(messages, index) {
-    return index >= Math.max(0, messages.length - MESSAGE_TAIL_WINDOW);
-  }
-
-  function isPanelExpanded() {
-    return Boolean(state.panel && !state.panel.classList.contains("is-collapsed"));
-  }
-
-  function shouldRunBackgroundScan() {
-    if (document.hidden) {
-      return false;
-    }
-
-    return state.config.active || isPanelExpanded();
-  }
-
-  function cleanMessageText(rawText, senderName) {
-    const lines = String(rawText || "")
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter(Boolean);
-
-    if (!lines.length) {
-      return "";
-    }
-
-    if (senderName && normalizeText(lines[0]) === normalizeText(senderName)) {
-      lines.shift();
-    }
-
-    const lastLine = lines[lines.length - 1] || "";
-    if (/^\d{1,2}:\d{2}$/.test(lastLine)) {
-      lines.pop();
-    }
-
-    return lines.join("\n").trim();
-  }
-
-  function getMessageText(node, senderName) {
-    const containers = [];
-    const primaryTextSelector = '[data-testid="msg-text"], [data-testid="selectable-text"], .selectable-text';
-    if (node instanceof HTMLElement && node.matches(primaryTextSelector)) {
-      containers.push(node);
-    }
-    containers.push(...Array.from(node.querySelectorAll(primaryTextSelector)));
-
-    if (!containers.length) {
-      if (node instanceof HTMLElement && node.matches(".copyable-text")) {
-        containers.push(node);
-      }
-      containers.push(...Array.from(node.querySelectorAll(".copyable-text")));
-    }
-
-    const parts = [];
-
-    for (const container of containers) {
-      const text = container.innerText?.trim();
-      if (text) {
-        parts.push(text);
-      }
-    }
-
-    const uniqueParts = Array.from(new Set(parts));
-    if (uniqueParts.length) {
-      return cleanMessageText(uniqueParts.join("\n").trim(), senderName);
-    }
-
-    const fallback = node.innerText?.trim() || "";
-    return cleanMessageText(fallback.slice(0, 500), senderName);
-  }
-
-  function getMessageDirection(node) {
-    const messageNode =
-      node.closest?.(".message-in, .message-out") ||
-      node.querySelector?.(".message-in, .message-out");
-
-    if (!(messageNode instanceof HTMLElement)) {
-      return "";
-    }
-
-    if (messageNode.classList.contains("message-out")) {
-      return "out";
-    }
-
-    if (messageNode.classList.contains("message-in")) {
-      return "in";
-    }
-
-    return "";
-  }
-
-  function parseMessageNode(node) {
-    const metaNode =
-      (node instanceof HTMLElement && node.matches("[data-pre-plain-text]") ? node : null) ||
-      node.querySelector("[data-pre-plain-text]");
-    const metaText = metaNode?.getAttribute("data-pre-plain-text") || "";
-    const timestampMs = parseMetaTimestampMs(metaText);
-    const sender = parseSender(metaText);
-    const text = getMessageText(node, sender);
-    const id =
-      node.getAttribute("data-id") ||
-      metaNode?.closest("[data-id]")?.getAttribute("data-id") ||
-      `${sender}|${text}`;
-    const normalizedSender = normalizeText(sender);
-    const direction = getMessageDirection(node);
-    if (direction === "out" && normalizedSender) {
-      state.selfSenderNames.add(normalizedSender);
-    }
-    const isOutgoing =
-      direction === "out" ||
-      (direction !== "in" && normalizedSender && state.selfSenderNames.has(normalizedSender));
-    const isSystem = !metaText || !sender;
-
-    if (!text) {
-      return null;
-    }
-
-    return { id, sender, text, metaText, timestampMs, isOutgoing, isSystem };
-  }
-
-  function collectParsedMessages(limit = 60) {
-    const nodes = getMessageElements().slice(-limit);
-    const parsed = [];
-
-    for (const node of nodes) {
-      const item = parseMessageNode(node);
-      if (item?.id) {
-        parsed.push(item);
-      }
-    }
-
-    return parsed;
-  }
-
-  function markProcessed(messageId) {
-    state.processedMessageIds.add(messageId);
-    if (state.processedMessageIds.size <= MAX_TRACKED_MESSAGES) {
+  function scanMessages(options = {}) {
+    const { force = false } = options;
+    if (!syncCurrentChat()) {
       return;
     }
 
-    const first = state.processedMessageIds.values().next();
-    if (!first.done) {
-      state.processedMessageIds.delete(first.value);
+    if (!force && !state.config.active && !isPanelOpen()) {
+      return;
     }
+
+    const messages = collectMessages();
+    for (const [index, message] of messages.entries()) {
+      if (state.seenIds.has(message.id)) {
+        continue;
+      }
+
+      rememberSeen(message.id);
+
+      if (message.incoming) {
+        rememberSender(message.sender);
+      }
+
+      if (!isFreshMessage(message, index, messages)) {
+        continue;
+      }
+
+      maybeReply(message);
+    }
+
+    refreshStatus();
   }
 
   function findComposer() {
@@ -1074,52 +673,68 @@
     return null;
   }
 
-  function findSendButton() {
-    const selectors = [
-      '#main footer button[aria-label="Enviar"]',
-      '#main footer button[aria-label="Send"]',
-      '#main footer [data-testid="compose-btn-send"]',
-      '#main footer button span[data-icon="send"]',
-      '#main footer button span[data-icon="wds-ic-send-filled"]',
-    ];
-
-    for (const selector of selectors) {
-      const node = document.querySelector(selector);
-      const button = node instanceof HTMLButtonElement ? node : node?.closest?.("button");
-      if (button instanceof HTMLButtonElement) {
-        return button;
-      }
-    }
-
-    const icon = document.querySelector('#main footer [data-icon*="send"]');
-    return icon instanceof HTMLElement ? icon.closest("button") : null;
-  }
-
-  function isComposerBusy(composer) {
-    return Boolean(getComposerText(composer));
-  }
-
   function getComposerText(composer) {
     return String(composer?.innerText || composer?.textContent || "")
       .replace(/\u00a0/g, " ")
       .trim();
   }
 
-  function selectComposerContents(composer) {
-    composer.focus();
+  function findSendButton() {
+    const selectors = [
+      '#main footer button[aria-label="Enviar"]',
+      '#main footer button[aria-label="Send"]',
+      '#main footer [data-testid="compose-btn-send"]',
+      '#main footer span[data-icon="send"]',
+      '#main footer span[data-icon="wds-ic-send-filled"]',
+    ];
 
-    const selection = window.getSelection();
-    if (!selection) {
-      return;
+    for (const selector of selectors) {
+      const node = document.querySelector(selector);
+      const button = node instanceof HTMLButtonElement ? node : node?.closest?.("button");
+      if (button instanceof HTMLButtonElement && !button.disabled && button.getAttribute("aria-disabled") !== "true") {
+        return button;
+      }
     }
 
-    const range = document.createRange();
-    range.selectNodeContents(composer);
-    selection.removeAllRanges();
-    selection.addRange(range);
+    return null;
   }
 
-  function dispatchComposerInput(composer, text, inputType = "insertText") {
+  async function waitForSendButton(timeoutMs = 2500) {
+    const startedAt = Date.now();
+    while (Date.now() - startedAt < timeoutMs) {
+      const button = findSendButton();
+      if (button) {
+        return button;
+      }
+      await wait(80);
+    }
+    return null;
+  }
+
+  async function waitForComposerText(composer, expectedText, timeoutMs = 1200) {
+    const expected = String(expectedText || "").trim();
+    const startedAt = Date.now();
+    while (Date.now() - startedAt < timeoutMs) {
+      if (getComposerText(composer) === expected) {
+        return true;
+      }
+      await wait(50);
+    }
+    return false;
+  }
+
+  async function waitForComposerEmpty(composer, timeoutMs = 3000) {
+    const startedAt = Date.now();
+    while (Date.now() - startedAt < timeoutMs) {
+      if (!getComposerText(composer)) {
+        return true;
+      }
+      await wait(80);
+    }
+    return false;
+  }
+
+  function dispatchInput(composer, text, inputType = "insertText") {
     try {
       composer.dispatchEvent(
         new InputEvent("input", {
@@ -1132,37 +747,77 @@
     } catch (error) {
       composer.dispatchEvent(new Event("input", { bubbles: true, cancelable: true }));
     }
-
-    composer.dispatchEvent(new Event("change", { bubbles: true }));
   }
 
-  function clearComposerText(composer) {
-    selectComposerContents(composer);
+  function selectComposer(composer) {
+    composer.focus();
+    const selection = window.getSelection();
+    if (!selection) {
+      return;
+    }
+
+    const range = document.createRange();
+    range.selectNodeContents(composer);
+    selection.removeAllRanges();
+    selection.addRange(range);
+  }
+
+  function clearComposer(composer) {
+    if (!getComposerText(composer)) {
+      return;
+    }
+
+    selectComposer(composer);
     document.execCommand("delete", false);
 
     if (getComposerText(composer)) {
       composer.textContent = "";
-      dispatchComposerInput(composer, "", "deleteContentBackward");
+      dispatchInput(composer, "", "deleteContentBackward");
     }
   }
 
-  function setComposerText(composer, text) {
-    clearComposerText(composer);
-    selectComposerContents(composer);
+  function pasteText(composer, text) {
+    try {
+      const data = new DataTransfer();
+      data.setData("text/plain", text);
+      const event = new ClipboardEvent("paste", {
+        bubbles: true,
+        cancelable: true,
+        clipboardData: data,
+      });
+      composer.dispatchEvent(event);
+    } catch (error) {
+      return false;
+    }
 
-    const inserted = document.execCommand("insertText", false, text);
-    if (inserted) {
+    return true;
+  }
+
+  async function insertComposerText(composer, text) {
+    clearComposer(composer);
+    composer.focus();
+    document.execCommand("insertText", false, text);
+    await wait(80);
+
+    if (getComposerText(composer) === text.trim()) {
       return;
     }
 
-    if (getComposerText(composer) !== text.trim()) {
-      composer.textContent = text;
-      dispatchComposerInput(composer, text);
+    clearComposer(composer);
+    pasteText(composer, text);
+    await wait(120);
+
+    if (getComposerText(composer) === text.trim()) {
+      return;
     }
+
+    clearComposer(composer);
+    composer.textContent = text;
+    dispatchInput(composer, text);
   }
 
-  function pressEnterToSend(composer) {
-    const eventOptions = {
+  function pressEnter(composer) {
+    const options = {
       bubbles: true,
       cancelable: true,
       key: "Enter",
@@ -1171,313 +826,49 @@
       keyCode: 13,
     };
 
-    composer.dispatchEvent(new KeyboardEvent("keydown", eventOptions));
-    composer.dispatchEvent(new KeyboardEvent("keypress", eventOptions));
-    composer.dispatchEvent(new KeyboardEvent("keyup", eventOptions));
+    composer.dispatchEvent(new KeyboardEvent("keydown", options));
+    composer.dispatchEvent(new KeyboardEvent("keypress", options));
+    composer.dispatchEvent(new KeyboardEvent("keyup", options));
   }
 
-  async function waitForSendButton(timeoutMs = 2500) {
-    const startedAt = Date.now();
-
-    while (Date.now() - startedAt <= timeoutMs) {
-      const sendButton = findSendButton();
-      if (sendButton && !sendButton.disabled && sendButton.getAttribute("aria-disabled") !== "true") {
-        return sendButton;
-      }
-
-      await wait(80);
+  async function sendMessage(text) {
+    const message = String(text || "").trim();
+    if (!message) {
+      throw new Error("Mensagem vazia.");
     }
 
-    return null;
-  }
-
-  async function waitForComposerText(composer, expectedText, timeoutMs = 1200) {
-    const expected = String(expectedText || "").trim();
-    const startedAt = Date.now();
-
-    while (Date.now() - startedAt <= timeoutMs) {
-      if (getComposerText(composer) === expected) {
-        return true;
-      }
-
-      await wait(50);
-    }
-
-    return false;
-  }
-
-  async function waitForComposerToClear(composer, timeoutMs = 2500) {
-    const startedAt = Date.now();
-
-    while (Date.now() - startedAt <= timeoutMs) {
-      if (!getComposerText(composer)) {
-        return true;
-      }
-
-      await wait(80);
-    }
-
-    return false;
-  }
-
-  async function sendReply(replyText) {
     const composer = findComposer();
     if (!composer) {
       throw new Error("Nao achei o campo de mensagem.");
     }
 
-    if (state.config.blockWhileTyping && isComposerBusy(composer)) {
-      throw new Error("A caixa de mensagem ja tem texto digitado.");
+    if (state.config.blockWhileTyping && getComposerText(composer)) {
+      throw new Error("A caixa de mensagem ja tem texto. Nao vou sobrescrever.");
     }
 
-    setComposerText(composer, replyText);
+    await insertComposerText(composer, message);
 
-    if (!(await waitForComposerText(composer, replyText))) {
-      throw new Error("O WhatsApp nao aceitou o texto no campo de mensagem.");
+    if (!(await waitForComposerText(composer, message))) {
+      throw new Error("O WhatsApp nao aceitou o texto no campo.");
     }
 
-    const sendButton = await waitForSendButton();
-    if (sendButton) {
-      sendButton.click();
+    const button = await waitForSendButton();
+    if (button) {
+      button.click();
     } else {
-      pressEnterToSend(composer);
+      pressEnter(composer);
     }
 
-    if (!(await waitForComposerToClear(composer))) {
-      throw new Error("O WhatsApp nao confirmou o envio; a mensagem continuou na caixa.");
+    if (!(await waitForComposerEmpty(composer))) {
+      throw new Error("O WhatsApp nao confirmou o envio; a caixa continuou preenchida.");
     }
   }
 
   async function sendManualTestMessage(customText) {
-    const text = String(customText || "").trim() || getManualTestMessage();
-    if (!text) {
-      throw new Error("Nao ha texto para o teste.");
-    }
-
-    await sendReply(text);
-    log(`Teste enviado manualmente: "${text}"`, true);
+    const text = String(customText || "").trim() || parseLines(state.config.responses)[0] || "teste wa trigger";
+    await sendMessage(text);
+    log(`Teste enviado: "${text}"`, true);
     return text;
-  }
-
-  function wait(ms) {
-    return new Promise((resolve) => window.setTimeout(resolve, ms));
-  }
-
-  function randomDelayMs() {
-    const min = state.config.randomDelayMinMs;
-    const max = state.config.randomDelayMaxMs;
-    if (max <= min) {
-      return min;
-    }
-    return Math.floor(min + Math.random() * (max - min));
-  }
-
-  function pruneProtectionState(now = Date.now()) {
-    state.replyHistory = state.replyHistory.filter((timestamp) => now - timestamp <= state.config.replyWindowMs);
-
-    for (const [senderKey, timestamp] of state.lastReplyBySender.entries()) {
-      if (now - timestamp > Math.max(state.config.senderCooldownMs, state.config.replyWindowMs)) {
-        state.lastReplyBySender.delete(senderKey);
-      }
-    }
-
-    for (const [signature, timestamp] of state.lastTriggerBySignature.entries()) {
-      if (now - timestamp > Math.max(state.config.duplicateWindowMs, 3000)) {
-        state.lastTriggerBySignature.delete(signature);
-      }
-    }
-  }
-
-  function getTriggerSignature(message) {
-    return `${senderRuleKey(message.sender)}|${normalizeText(message.text)}`;
-  }
-
-  function checkReplyProtection(message) {
-    const now = Date.now();
-    pruneProtectionState(now);
-
-    if (state.config.singlePendingReply && state.pendingReplies.size > 0) {
-      return "Ja existe uma resposta pendente, entao este trigger foi ignorado.";
-    }
-
-    const elapsed = now - state.lastReplyAt;
-    if (elapsed < state.config.cooldownMs) {
-      return `Cooldown global ativo. Ignorando: "${message.text}"`;
-    }
-
-    const senderKey = senderRuleKey(message.sender);
-    const lastSenderReplyAt = state.lastReplyBySender.get(senderKey) || 0;
-    if (state.config.senderCooldownMs > 0 && now - lastSenderReplyAt < state.config.senderCooldownMs) {
-      return `Cooldown do remetente ${message.sender} ainda ativo.`;
-    }
-
-    const signature = getTriggerSignature(message);
-    if (state.pendingTriggerSignatures.has(signature)) {
-      return "Esse gatilho ja esta em processamento.";
-    }
-
-    const lastDuplicateAt = state.lastTriggerBySignature.get(signature) || 0;
-    if (now - lastDuplicateAt < Math.max(state.config.duplicateWindowMs, 3000)) {
-      return "Mensagem repetida bloqueada pela protecao de duplicidade.";
-    }
-
-    if (state.config.maxRepliesPerWindow > 0 && state.replyHistory.length >= state.config.maxRepliesPerWindow) {
-      return `Limite de ${state.config.maxRepliesPerWindow} respostas na janela atual atingido.`;
-    }
-
-    return "";
-  }
-
-  function registerReply(message) {
-    const now = Date.now();
-    state.lastReplyAt = now;
-    state.replyHistory.push(now);
-    state.lastReplyBySender.set(senderRuleKey(message.sender), now);
-    state.lastTriggerBySignature.set(getTriggerSignature(message), now);
-    pruneProtectionState(now);
-  }
-
-  function seedCurrentMessagesAsSeen() {
-    state.processedMessageIds.clear();
-    const parsedMessages = collectParsedMessages();
-    mergeSeenCounts(countMessageKeys(parsedMessages));
-
-    for (const parsed of parsedMessages) {
-      markProcessed(parsed.id);
-      if (parsed.sender && !parsed.isSystem && !parsed.isOutgoing) {
-        rememberRecentSender(parsed.sender);
-      }
-    }
-  }
-
-  function syncCurrentChat(forceReseed = false) {
-    const nextChatKey = getCurrentChatKey();
-    if (!nextChatKey) {
-      return false;
-    }
-
-    if (!forceReseed && state.currentChatKey === nextChatKey) {
-      return true;
-    }
-
-    state.currentChatKey = nextChatKey;
-    state.chatBaselineMsByChat.set(state.currentChatKey, Date.now());
-    state.pendingReplies.clear();
-    state.pendingTriggerSignatures.clear();
-    state.recentSenders = [];
-    renderCurrentChatSenders();
-    seedCurrentMessagesAsSeen();
-    renderCurrentChatSenders();
-    log(`Chat sincronizado: ${getCurrentChatTitle()}. Mensagens antigas foram ignoradas.`, true);
-    refreshStatus();
-    return true;
-  }
-
-  async function maybeReply(message) {
-    if (!state.config.active) {
-      return;
-    }
-
-    if (message.isSystem || message.isOutgoing) {
-      return;
-    }
-
-    if (!message.sender || !senderMatches(message.sender)) {
-      return;
-    }
-
-    if (!messageMatches(message.text)) {
-      return;
-    }
-
-    if (state.pendingReplies.has(message.id)) {
-      return;
-    }
-
-    const protectionBlockReason = checkReplyProtection(message);
-    if (protectionBlockReason) {
-      log(protectionBlockReason);
-      return;
-    }
-
-    const replyText = pickResponse();
-    if (!replyText) {
-      log("Sem respostas configuradas, nada foi enviado.");
-      return;
-    }
-
-    state.pendingReplies.add(message.id);
-    state.pendingTriggerSignatures.add(getTriggerSignature(message));
-    const delay = randomDelayMs();
-    const chatKeyAtTrigger = state.currentChatKey;
-    log(`Trigger detectado de ${message.sender}. Respondendo em ${(delay / 1000).toFixed(1)} s.`);
-
-    try {
-      await wait(delay);
-
-      if (!chatKeyAtTrigger || state.currentChatKey !== chatKeyAtTrigger) {
-        log("Conversa mudou antes do envio, resposta cancelada.");
-        return;
-      }
-
-      await sendReply(replyText);
-      registerReply(message);
-      log(`Resposta enviada: "${replyText}"`, true);
-    } catch (error) {
-      log(`Falha ao responder: ${error.message || error}`, true);
-    } finally {
-      state.pendingReplies.delete(message.id);
-      state.pendingTriggerSignatures.delete(getTriggerSignature(message));
-    }
-  }
-
-  function scanMessages(options = {}) {
-    const { force = false } = options;
-    syncCurrentChat();
-
-    if (!force && !shouldRunBackgroundScan()) {
-      return;
-    }
-
-    const parsedMessages = collectParsedMessages();
-    if (!parsedMessages.length) {
-      return;
-    }
-
-    const seenCounts = getSeenCountsForCurrentChat();
-    const currentCounts = countMessageKeys(parsedMessages);
-    const occurrenceCounts = new Map();
-
-    for (const [index, parsed] of parsedMessages.entries()) {
-      const key = getMessageStableKey(parsed);
-      const occurrenceIndex = (occurrenceCounts.get(key) || 0) + 1;
-      occurrenceCounts.set(key, occurrenceIndex);
-
-      if (state.processedMessageIds.has(parsed.id)) {
-        continue;
-      }
-
-      markProcessed(parsed.id);
-      if (occurrenceIndex <= (seenCounts.get(key) || 0)) {
-        continue;
-      }
-
-      if (parsed.sender && !parsed.isSystem && !parsed.isOutgoing) {
-        rememberRecentSender(parsed.sender);
-      }
-
-      if (!isMessageAfterChatBaseline(parsed)) {
-        continue;
-      }
-
-      if (!isNearMessageTail(parsedMessages, index)) {
-        continue;
-      }
-
-      maybeReply(parsed);
-    }
-
-    mergeSeenCounts(currentCounts);
   }
 
   function scheduleScan(delay = 120) {
@@ -1486,362 +877,188 @@
   }
 
   function attachObserver() {
-    if (!shouldRunBackgroundScan()) {
+    const root = getMessagesRoot() || document.body;
+    if (!root || state.observer?.__root === root) {
       return;
     }
 
-    const nextRoot = document.querySelector("#main") || document.body;
-    if (!nextRoot || state.observedRoot === nextRoot) {
-      return;
-    }
-
-    if (state.observer) {
-      state.observer.disconnect();
-    }
-
+    state.observer?.disconnect();
     state.observer = new MutationObserver((mutations) => {
       if (mutations.some((mutation) => mutation.addedNodes.length > 0)) {
-        scheduleScan(80);
+        scheduleScan(120);
       }
-      refreshStatus();
     });
-
-    state.observer.observe(nextRoot, { childList: true, subtree: true });
-    state.observedRoot = nextRoot;
+    state.observer.observe(root, { childList: true, subtree: true });
+    state.observer.__root = root;
     log("Observador conectado.");
-  }
-
-  function refreshStatus() {
-    if (!state.ui.status) {
-      return;
-    }
-
-    const currentTitle = getCurrentChatTitle() || "nenhuma conversa aberta";
-    const activeText = state.config.active ? "ativo" : "pausado";
-    const senderCount = getAnySenderForChat()
-      ? "qualquer"
-      : (getWatchedSenderRulesForChat().length || "nenhum");
-    pruneProtectionState();
-    state.ui.status.textContent = `Status: ${activeText} | chat atual: ${currentTitle} | remetentes: ${senderCount} | fila: ${state.pendingReplies.size} | janela: ${state.replyHistory.length}`;
-    state.ui.toggle.checked = state.config.active;
-    state.ui.blockWhileTyping.checked = state.config.blockWhileTyping;
-    state.ui.singlePendingReply.checked = state.config.singlePendingReply;
-    state.ui.debug.checked = state.config.debug;
-    if (state.ui.launcher) {
-      state.ui.launcher.dataset.active = state.config.active ? "true" : "false";
-      state.ui.launcher.textContent = state.config.active ? "WA ON" : "WA OFF";
-    }
   }
 
   function buildPanel() {
     const panel = document.createElement("div");
     panel.id = PANEL_ID;
-    panel.classList.add("is-collapsed");
+    panel.className = "is-collapsed";
     panel.innerHTML = `
       <button type="button" class="wa-trigger-launcher" data-action="toggle-panel">WA OFF</button>
-      <div class="wa-trigger-card">
-        <div class="wa-trigger-header">
+      <section class="wa-trigger-card">
+        <header>
           <strong>WA Trigger</strong>
-          <button type="button" data-action="collapse">×</button>
-        </div>
-        <div class="wa-trigger-body">
-          <label class="wa-trigger-inline">
-            <input type="checkbox" data-field="active" />
-            Ativar automacao
-          </label>
-          <label class="wa-trigger-inline">
-            <input type="checkbox" data-field="anySender" />
-            Qualquer contato
-          </label>
-          <div class="wa-trigger-hint">
-            O script observa somente a conversa aberta no momento. Ao trocar de chat, ele passa a seguir o chat novo sem responder mensagens antigas.
+          <button type="button" data-action="collapse">x</button>
+        </header>
+        <main>
+          <label class="inline"><input type="checkbox" data-field="active"> Ativar automacao</label>
+          <label class="inline"><input type="checkbox" data-field="anySender"> Qualquer contato pode disparar</label>
+          <label>Contatos permitidos<textarea data-field="watchedSenders" rows="3" placeholder="Um nome ou numero por linha"></textarea></label>
+          <div class="chips" data-role="sender-chips"></div>
+          <div class="actions">
+            <button type="button" data-action="load-senders">Ler contatos</button>
+            <button type="button" data-action="select-senders">Marcar detectados</button>
+            <button type="button" data-action="clear-senders">Limpar contatos</button>
           </div>
-          <label>
-            Contatos ou numeros permitidos
-            <textarea data-field="watchedSenders" rows="3" placeholder="Opcional: um por linha"></textarea>
-          </label>
-          <div class="wa-trigger-actions">
-            <button type="button" data-action="load-senders">Ler contatos do chat</button>
-            <button type="button" data-action="select-all-senders">Marcar todos</button>
-            <button type="button" data-action="clear-senders">Limpar marcados</button>
+          <label>Gatilhos<textarea data-field="triggers" rows="4" placeholder="Um gatilho por linha. Ex: teste"></textarea></label>
+          <label>Respostas<textarea data-field="responses" rows="4" placeholder="Uma resposta por linha"></textarea></label>
+          <div class="grid">
+            <label>Match<select data-field="matchMode"><option value="contains">contains</option><option value="exact">exact</option></select></label>
+            <label>Cooldown geral (s)<input type="number" data-field="cooldownMs" min="0" step="1"></label>
+            <label>Cooldown contato (s)<input type="number" data-field="senderCooldownMs" min="0" step="1"></label>
+            <label>Bloquear repetida (s)<input type="number" data-field="duplicateWindowMs" min="0" step="1"></label>
+            <label>Max por janela<input type="number" data-field="maxRepliesPerWindow" min="0" step="1"></label>
+            <label>Janela (s)<input type="number" data-field="replyWindowMs" min="0" step="1"></label>
+            <label>Atraso min (s)<input type="number" data-field="randomDelayMinMs" min="0" step="0.1"></label>
+            <label>Atraso max (s)<input type="number" data-field="randomDelayMaxMs" min="0" step="0.1"></label>
           </div>
-          <div class="wa-trigger-hint">
-            Contatos detectados neste chat. Marque so os que podem disparar a resposta.
-          </div>
-          <div class="wa-trigger-chip-list" data-role="sender-chips"></div>
-          <label>Gatilhos</label>
-          <div class="wa-trigger-list-box">
-            <div class="wa-trigger-dynamic-list" data-role="trigger-list"></div>
-            <button type="button" data-action="add-trigger">+ Gatilho</button>
-          </div>
-          <label>Respostas aleatorias</label>
-          <div class="wa-trigger-list-box">
-            <div class="wa-trigger-dynamic-list" data-role="response-list"></div>
-            <button type="button" data-action="add-response">+ Resposta</button>
-          </div>
-          <div class="wa-trigger-grid">
-            <label>
-              Match
-              <select data-field="matchMode">
-                <option value="contains">contains</option>
-                <option value="exact">exact</option>
-              </select>
-            </label>
-            <label>
-              Cooldown geral (s)
-              <input type="number" data-field="cooldownMs" min="0" step="1" />
-            </label>
-            <label>
-              Cooldown contato (s)
-              <input type="number" data-field="senderCooldownMs" min="0" step="1" />
-            </label>
-            <label>
-              Bloquear repetida por (s)
-              <input type="number" data-field="duplicateWindowMs" min="0" step="1" />
-            </label>
-            <label>
-              Max respostas por vez
-              <input type="number" data-field="maxRepliesPerWindow" min="0" step="1" />
-            </label>
-            <label>
-              Janela de limite (s)
-              <input type="number" data-field="replyWindowMs" min="0" step="1" />
-            </label>
-            <label>
-              Atraso min (s)
-              <input type="number" data-field="randomDelayMinMs" min="0" step="0.1" />
-            </label>
-            <label>
-              Atraso max (s)
-              <input type="number" data-field="randomDelayMaxMs" min="0" step="0.1" />
-            </label>
-          </div>
-          <label class="wa-trigger-inline">
-            <input type="checkbox" data-field="blockWhileTyping" />
-            Nao sobrescrever texto digitado
-          </label>
-          <label class="wa-trigger-inline">
-            <input type="checkbox" data-field="singlePendingReply" />
-            Uma resposta pendente por vez
-          </label>
-          <label class="wa-trigger-inline">
-            <input type="checkbox" data-field="debug" />
-            Mostrar logs
-          </label>
-          <div class="wa-trigger-actions">
-            <button type="button" data-action="scan">Ler chat agora</button>
+          <label class="inline"><input type="checkbox" data-field="blockWhileTyping"> Nao sobrescrever caixa digitada</label>
+          <label class="inline"><input type="checkbox" data-field="singlePendingReply"> Uma resposta pendente por vez</label>
+          <label class="inline"><input type="checkbox" data-field="debug"> Mostrar logs</label>
+          <div class="actions">
+            <button type="button" data-action="scan">Ler agora</button>
             <button type="button" data-action="send-test">Enviar teste</button>
-            <button type="button" data-action="reset-runtime">Resetar</button>
+            <button type="button" data-action="reset">Reset memoria</button>
             <button type="button" data-action="clear-log">Limpar log</button>
           </div>
-          <div class="wa-trigger-status" data-role="status"></div>
-          <pre class="wa-trigger-log" data-role="log"></pre>
-        </div>
-      </div>
+          <p class="status" data-role="status"></p>
+          <pre data-role="log"></pre>
+        </main>
+      </section>
     `;
 
     const style = document.createElement("style");
     style.textContent = `
       #${PANEL_ID} {
         position: fixed;
-        bottom: 18px;
         right: 18px;
+        bottom: 18px;
         z-index: 999999;
         display: flex;
         flex-direction: column;
         align-items: flex-end;
         gap: 10px;
         font-family: Arial, sans-serif;
-        color: #e8fff8;
+        color: #eefbf4;
       }
-
-      #${PANEL_ID} .wa-trigger-launcher {
-        border: 0;
-        min-width: 72px;
-        height: 44px;
-        border-radius: 999px;
-        padding: 0 16px;
-        background: linear-gradient(135deg, #1f8f4d, #25d366);
-        color: #052814;
-        font-weight: 800;
-        cursor: pointer;
-        box-shadow: 0 12px 30px rgba(0, 0, 0, 0.22);
-      }
-
-      #${PANEL_ID} .wa-trigger-launcher[data-active="false"] {
-        background: linear-gradient(135deg, #6c757d, #adb5bd);
-        color: #0b1216;
-      }
-
-      #${PANEL_ID} .wa-trigger-card {
-        width: 360px;
-        max-height: calc(100vh - 36px);
-        overflow: auto;
-        background: rgba(17, 27, 33, 0.96);
-        border: 1px solid rgba(37, 211, 102, 0.35);
-        border-radius: 14px;
-        box-shadow: 0 18px 40px rgba(0, 0, 0, 0.28);
-        backdrop-filter: blur(10px);
-      }
-
-      #${PANEL_ID} .wa-trigger-header {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        padding: 10px 12px;
-        border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-      }
-
-      #${PANEL_ID} .wa-trigger-header button,
-      #${PANEL_ID} .wa-trigger-actions button {
+      #${PANEL_ID}.is-collapsed .wa-trigger-card { display: none; }
+      #${PANEL_ID} button {
         border: 0;
         border-radius: 10px;
         background: #25d366;
-        color: #052814;
-        font-weight: 700;
+        color: #062414;
         cursor: pointer;
+        font-weight: 700;
         padding: 8px 10px;
       }
-
-      #${PANEL_ID} .wa-trigger-body {
+      #${PANEL_ID} .wa-trigger-launcher {
+        min-width: 74px;
+        height: 42px;
+        border-radius: 999px;
+        box-shadow: 0 12px 28px rgba(0,0,0,.28);
+      }
+      #${PANEL_ID} .wa-trigger-launcher[data-active="false"] {
+        background: #a7b0b6;
+        color: #111b21;
+      }
+      #${PANEL_ID} .wa-trigger-card {
+        width: 360px;
+        max-height: calc(100vh - 90px);
+        overflow: auto;
+        border: 1px solid rgba(37,211,102,.35);
+        border-radius: 14px;
+        background: rgba(17, 27, 33, .97);
+        box-shadow: 0 18px 44px rgba(0,0,0,.35);
+      }
+      #${PANEL_ID} header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        padding: 10px 12px;
+        border-bottom: 1px solid rgba(255,255,255,.08);
+      }
+      #${PANEL_ID} main {
         display: grid;
         gap: 10px;
         padding: 12px;
       }
-
       #${PANEL_ID} label {
         display: grid;
         gap: 6px;
         font-size: 12px;
       }
-
-      #${PANEL_ID} input[type="text"],
-      #${PANEL_ID} input[type="number"],
-      #${PANEL_ID} textarea,
-      #${PANEL_ID} select {
-        width: 100%;
-        box-sizing: border-box;
-        border: 1px solid rgba(255, 255, 255, 0.12);
-        border-radius: 10px;
-        background: rgba(255, 255, 255, 0.06);
-        color: #f3fff9;
-        padding: 8px 10px;
-        resize: vertical;
-      }
-
-      #${PANEL_ID} .wa-trigger-inline {
+      #${PANEL_ID} .inline {
         display: flex;
-        grid-auto-flow: column;
-        justify-content: start;
         align-items: center;
         gap: 8px;
       }
-
-      #${PANEL_ID} .wa-trigger-grid {
+      #${PANEL_ID} textarea,
+      #${PANEL_ID} input[type="number"],
+      #${PANEL_ID} select {
+        box-sizing: border-box;
+        width: 100%;
+        border: 1px solid rgba(255,255,255,.13);
+        border-radius: 10px;
+        background: rgba(255,255,255,.07);
+        color: #eefbf4;
+        padding: 8px 10px;
+      }
+      #${PANEL_ID} textarea { resize: vertical; }
+      #${PANEL_ID} .grid {
         display: grid;
         grid-template-columns: repeat(2, minmax(0, 1fr));
         gap: 10px;
       }
-
-      #${PANEL_ID} .wa-trigger-actions {
+      #${PANEL_ID} .actions,
+      #${PANEL_ID} .chips {
         display: flex;
-        gap: 8px;
         flex-wrap: wrap;
-      }
-
-      #${PANEL_ID} .wa-trigger-list-box {
-        display: grid;
         gap: 8px;
       }
-
-      #${PANEL_ID} .wa-trigger-dynamic-list {
-        display: grid;
-        gap: 8px;
-      }
-
-      #${PANEL_ID} .wa-trigger-list-row {
-        display: grid;
-        grid-template-columns: minmax(0, 1fr) auto;
-        gap: 8px;
-      }
-
-      #${PANEL_ID} .wa-trigger-list-row button,
-      #${PANEL_ID} .wa-trigger-list-box > button {
-        border: 0;
-        border-radius: 10px;
-        background: rgba(37, 211, 102, 0.16);
-        color: #d9fff0;
-        cursor: pointer;
-        padding: 8px 10px;
-        font-weight: 700;
-      }
-
-      #${PANEL_ID} .wa-trigger-status {
+      #${PANEL_ID} .chip {
+        border: 1px solid rgba(255,255,255,.14);
+        border-radius: 999px;
+        background: rgba(255,255,255,.07);
+        color: #eefbf4;
+        padding: 6px 9px;
         font-size: 12px;
-        color: #b6dfcc;
       }
-
-      #${PANEL_ID} .wa-trigger-hint {
+      #${PANEL_ID} .chip.is-selected {
+        border-color: rgba(37,211,102,.65);
+        background: rgba(37,211,102,.22);
+      }
+      #${PANEL_ID} .status {
+        margin: 0;
+        color: #b6dfcc;
         font-size: 12px;
-        line-height: 1.45;
-        color: #b6dfcc;
-        padding: 8px 10px;
-        border-radius: 10px;
-        background: rgba(255, 255, 255, 0.06);
+        line-height: 1.4;
       }
-
-      #${PANEL_ID} .wa-trigger-log {
-        min-height: 120px;
+      #${PANEL_ID} pre {
+        min-height: 110px;
         max-height: 180px;
         overflow: auto;
         margin: 0;
         border-radius: 10px;
-        background: rgba(0, 0, 0, 0.28);
+        background: rgba(0,0,0,.28);
         padding: 10px;
         white-space: pre-wrap;
         word-break: break-word;
         font-size: 11px;
         line-height: 1.45;
-      }
-
-      #${PANEL_ID} .wa-trigger-chip-list {
-        display: grid;
-        gap: 8px;
-      }
-
-      #${PANEL_ID} .wa-trigger-chip-list.is-disabled {
-        opacity: 0.55;
-      }
-
-      #${PANEL_ID} .wa-trigger-contact {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        border: 1px solid rgba(255, 255, 255, 0.14);
-        border-radius: 12px;
-        background: rgba(255, 255, 255, 0.06);
-        color: #f3fff9;
-        padding: 8px 10px;
-        cursor: pointer;
-        font-size: 12px;
-      }
-
-      #${PANEL_ID} .wa-trigger-contact.is-selected {
-        background: rgba(37, 211, 102, 0.22);
-        border-color: rgba(37, 211, 102, 0.45);
-      }
-
-      #${PANEL_ID} .wa-trigger-contact input {
-        margin: 0;
-      }
-
-      #${PANEL_ID} .wa-trigger-empty {
-        font-size: 12px;
-        color: #8fb3a2;
-      }
-
-      #${PANEL_ID}.is-collapsed .wa-trigger-card {
-        display: none;
       }
     `;
 
@@ -1851,12 +1068,12 @@
     state.panel = panel;
     state.ui = {
       launcher: panel.querySelector('[data-action="toggle-panel"]'),
-      toggle: panel.querySelector('[data-field="active"]'),
+      active: panel.querySelector('[data-field="active"]'),
       anySender: panel.querySelector('[data-field="anySender"]'),
       watchedSenders: panel.querySelector('[data-field="watchedSenders"]'),
       senderChips: panel.querySelector('[data-role="sender-chips"]'),
-      triggerList: panel.querySelector('[data-role="trigger-list"]'),
-      responseList: panel.querySelector('[data-role="response-list"]'),
+      triggers: panel.querySelector('[data-field="triggers"]'),
+      responses: panel.querySelector('[data-field="responses"]'),
       matchMode: panel.querySelector('[data-field="matchMode"]'),
       cooldownMs: panel.querySelector('[data-field="cooldownMs"]'),
       senderCooldownMs: panel.querySelector('[data-field="senderCooldownMs"]'),
@@ -1870,175 +1087,36 @@
       debug: panel.querySelector('[data-field="debug"]'),
       status: panel.querySelector('[data-role="status"]'),
       log: panel.querySelector('[data-role="log"]'),
-      scanButton: panel.querySelector('[data-action="scan"]'),
-      clearLogButton: panel.querySelector('[data-action="clear-log"]'),
-      loadSendersButton: panel.querySelector('[data-action="load-senders"]'),
-      selectAllSendersButton: panel.querySelector('[data-action="select-all-senders"]'),
-      clearSendersButton: panel.querySelector('[data-action="clear-senders"]'),
-      addTriggerButton: panel.querySelector('[data-action="add-trigger"]'),
-      addResponseButton: panel.querySelector('[data-action="add-response"]'),
-      sendTestButton: panel.querySelector('[data-action="send-test"]'),
-      resetRuntimeButton: panel.querySelector('[data-action="reset-runtime"]'),
-      collapseButton: panel.querySelector('[data-action="collapse"]'),
     };
 
-    state.ui.scanButton.addEventListener("click", () => {
-      log("Leitura manual disparada.");
-      scanMessages({ force: true });
-    });
+    panel.addEventListener("input", handlePanelInput);
+    panel.addEventListener("change", handlePanelInput);
+    panel.addEventListener("click", handlePanelClick);
+  }
 
-    state.ui.clearLogButton.addEventListener("click", () => {
-      state.logLines = [];
-      state.ui.log.textContent = "";
-    });
-
-    state.ui.loadSendersButton.addEventListener("click", () => {
-      loadRecentSendersFromChat();
-    });
-
-    state.ui.selectAllSendersButton.addEventListener("click", () => {
-      selectAllRecentSenders();
-    });
-
-    state.ui.clearSendersButton.addEventListener("click", () => {
-      if (state.ui.anySender?.checked) {
-        state.ui.anySender.checked = false;
-      }
-
-      updateWatchedSendersField([]);
-      persistCurrentPanel({ silent: false, rerender: false });
-      log("Lista de remetentes permitidos foi limpa.");
-    });
-
-    state.ui.addTriggerButton.addEventListener("click", () => {
-      addListRow(state.ui.triggerList, "trigger", "Ex: ou");
-      requestAutoSave();
-    });
-
-    state.ui.addResponseButton.addEventListener("click", () => {
-      addListRow(state.ui.responseList, "response", "Ex: pode enviar");
-      requestAutoSave();
-    });
-
-    state.ui.sendTestButton.addEventListener("click", async () => {
-      try {
-        await sendManualTestMessage();
-      } catch (error) {
-        log(`Falha no teste manual: ${error.message || error}`, true);
-      }
-    });
-
-    state.ui.resetRuntimeButton.addEventListener("click", () => {
-      resetRuntimeState({ keepLog: true });
-    });
-
-    state.ui.watchedSenders.addEventListener("input", () => {
-      renderSenderSuggestions();
-      requestAutoSave();
-    });
-
-    state.ui.anySender?.addEventListener("change", () => {
-      updateSenderFilterUI();
-      requestAutoSave();
-    });
-
-    state.ui.senderChips.addEventListener("change", (event) => {
-      const target = event.target;
-      if (!(target instanceof HTMLInputElement)) {
-        return;
-      }
-
-      const senderName = target.dataset.sender || target.closest("[data-sender]")?.dataset.sender;
-      if (senderName) {
-        toggleWatchedSender(senderName);
-      }
-    });
-
-    state.ui.triggerList.addEventListener("input", () => {
-      requestAutoSave();
-    });
-
-    state.ui.responseList.addEventListener("input", () => {
-      requestAutoSave();
-    });
-
-    state.ui.triggerList.addEventListener("click", (event) => {
-      const target = event.target;
-      if (target instanceof HTMLButtonElement && target.dataset.action === "remove-list-row") {
-        removeListRow(target);
-        requestAutoSave();
-      }
-    });
-
-    state.ui.responseList.addEventListener("click", (event) => {
-      const target = event.target;
-      if (target instanceof HTMLButtonElement && target.dataset.action === "remove-list-row") {
-        removeListRow(target);
-        requestAutoSave();
-      }
-    });
-
-    const autoSaveFields = [
-      state.ui.matchMode,
-      state.ui.cooldownMs,
-      state.ui.senderCooldownMs,
-      state.ui.duplicateWindowMs,
-      state.ui.maxRepliesPerWindow,
-      state.ui.replyWindowMs,
-      state.ui.randomDelayMinMs,
-      state.ui.randomDelayMaxMs,
-      state.ui.anySender,
-      state.ui.blockWhileTyping,
-      state.ui.singlePendingReply,
-      state.ui.debug,
-    ];
-
-    for (const field of autoSaveFields) {
-      field?.addEventListener("input", () => requestAutoSave());
-      field?.addEventListener("change", () => requestAutoSave());
-    }
-
-    state.ui.toggle.addEventListener("change", () => {
-      persistCurrentPanel({ silent: false, rerender: false });
-      if (state.ui.toggle.checked) {
-        attachObserver();
-        scheduleScan(120);
-      }
-    });
-
-    state.ui.launcher.addEventListener("click", () => {
-      panel.classList.toggle("is-collapsed");
-      if (!panel.classList.contains("is-collapsed")) {
-        scheduleScan(120);
-      }
-    });
-
-    state.ui.collapseButton.addEventListener("click", () => {
-      panel.classList.add("is-collapsed");
-    });
+  function isPanelOpen() {
+    return Boolean(state.panel && !state.panel.classList.contains("is-collapsed"));
   }
 
   function readConfigFromPanel() {
-    return applyAnySenderToConfig(applyWatchedSendersToConfig({
-      active: state.ui.toggle.checked,
-      anySender: state.ui.anySender?.checked !== false,
-      anySenderByChat: { ...(state.config.anySenderByChat || {}) },
-      watchedSenders: state.ui.watchedSenders.value,
-      watchedSendersByChat: { ...(state.config.watchedSendersByChat || {}) },
-      triggers: listToConfigString(getListValuesFromContainer(state.ui.triggerList)),
-      responses: listToConfigString(getListValuesFromContainer(state.ui.responseList)),
-      matchMode: state.ui.matchMode.value,
-      cooldownMs: secondsToMs(state.ui.cooldownMs.value, state.config.cooldownMs),
-      senderCooldownMs: secondsToMs(state.ui.senderCooldownMs.value, state.config.senderCooldownMs),
-      duplicateWindowMs: secondsToMs(state.ui.duplicateWindowMs.value, state.config.duplicateWindowMs),
-      maxRepliesPerWindow: state.ui.maxRepliesPerWindow.value,
-      replyWindowMs: secondsToMs(state.ui.replyWindowMs.value, state.config.replyWindowMs),
-      randomDelayMinMs: secondsToMs(state.ui.randomDelayMinMs.value, state.config.randomDelayMinMs),
-      randomDelayMaxMs: secondsToMs(state.ui.randomDelayMaxMs.value, state.config.randomDelayMaxMs),
-      blockWhileTyping: state.ui.blockWhileTyping.checked,
-      singlePendingReply: state.ui.singlePendingReply.checked,
-      debug: state.ui.debug.checked,
-    }, state.ui.watchedSenders.value), state.ui.anySender?.checked !== false);
+    return {
+      active: Boolean(state.ui.active?.checked),
+      anySender: Boolean(state.ui.anySender?.checked),
+      watchedSenders: state.ui.watchedSenders?.value || "",
+      triggers: state.ui.triggers?.value || "",
+      responses: state.ui.responses?.value || "",
+      matchMode: state.ui.matchMode?.value || "contains",
+      cooldownMs: secondsToMs(state.ui.cooldownMs?.value, state.config.cooldownMs),
+      senderCooldownMs: secondsToMs(state.ui.senderCooldownMs?.value, state.config.senderCooldownMs),
+      duplicateWindowMs: secondsToMs(state.ui.duplicateWindowMs?.value, state.config.duplicateWindowMs),
+      maxRepliesPerWindow: state.ui.maxRepliesPerWindow?.value,
+      replyWindowMs: secondsToMs(state.ui.replyWindowMs?.value, state.config.replyWindowMs),
+      randomDelayMinMs: secondsToMs(state.ui.randomDelayMinMs?.value, state.config.randomDelayMinMs),
+      randomDelayMaxMs: secondsToMs(state.ui.randomDelayMaxMs?.value, state.config.randomDelayMaxMs),
+      blockWhileTyping: Boolean(state.ui.blockWhileTyping?.checked),
+      singlePendingReply: Boolean(state.ui.singlePendingReply?.checked),
+      debug: Boolean(state.ui.debug?.checked),
+    };
   }
 
   function renderConfig() {
@@ -2046,11 +1124,11 @@
       return;
     }
 
-    state.ui.toggle.checked = state.config.active;
-    state.ui.anySender.checked = getAnySenderForChat();
-    state.ui.watchedSenders.value = getWatchedSendersForChat();
-    setListValuesInContainer(state.ui.triggerList, "trigger", parseMultilineList(state.config.triggers), "Ex: ou");
-    setListValuesInContainer(state.ui.responseList, "response", parseMultilineList(state.config.responses), "Ex: pode enviar");
+    state.ui.active.checked = state.config.active;
+    state.ui.anySender.checked = state.config.anySender;
+    state.ui.watchedSenders.value = state.config.watchedSenders;
+    state.ui.triggers.value = state.config.triggers;
+    state.ui.responses.value = state.config.responses;
     state.ui.matchMode.value = state.config.matchMode;
     state.ui.cooldownMs.value = String(msToSeconds(state.config.cooldownMs));
     state.ui.senderCooldownMs.value = String(msToSeconds(state.config.senderCooldownMs));
@@ -2062,84 +1140,236 @@
     state.ui.blockWhileTyping.checked = state.config.blockWhileTyping;
     state.ui.singlePendingReply.checked = state.config.singlePendingReply;
     state.ui.debug.checked = state.config.debug;
-    updateSenderFilterUI();
-    renderSenderSuggestions();
+    renderSenderChips();
+    refreshStatus();
   }
 
-  function canStartRuntime() {
-    return Boolean(
-      document.body &&
-        document.head &&
-        document.querySelector("#pane-side") &&
-        document.querySelector("#main")
-    );
+  function handlePanelInput(event) {
+    const target = event.target;
+    if (!(target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement)) {
+      return;
+    }
+
+    window.clearTimeout(state.autoSaveTimer);
+    state.autoSaveTimer = window.setTimeout(() => {
+      saveConfig(readConfigFromPanel(), { silent: true, render: false });
+    }, 180);
   }
 
-  function startRuntime() {
-    if (state.runtimeStarted || !canStartRuntime() || document.getElementById(PANEL_ID)) {
+  function handlePanelClick(event) {
+    const button = event.target?.closest?.("button");
+    if (!(button instanceof HTMLButtonElement)) {
+      return;
+    }
+
+    const action = button.dataset.action;
+
+    if (action === "toggle-panel") {
+      state.panel.classList.toggle("is-collapsed");
+      if (isPanelOpen()) {
+        scanMessages({ force: true });
+      }
+      return;
+    }
+
+    if (action === "collapse") {
+      state.panel.classList.add("is-collapsed");
+      return;
+    }
+
+    if (action === "load-senders") {
+      loadRecentSendersFromChat();
+      return;
+    }
+
+    if (action === "select-senders") {
+      state.ui.anySender.checked = false;
+      state.ui.watchedSenders.value = listToText(state.recentSenders);
+      saveConfig(readConfigFromPanel());
+      return;
+    }
+
+    if (action === "clear-senders") {
+      state.ui.anySender.checked = false;
+      state.ui.watchedSenders.value = "";
+      saveConfig(readConfigFromPanel());
+      return;
+    }
+
+    if (action === "scan") {
+      scanMessages({ force: true });
+      log("Leitura manual feita.");
+      return;
+    }
+
+    if (action === "send-test") {
+      sendManualTestMessage().catch((error) => log(`Falha no teste: ${error.message || error}`, true));
+      return;
+    }
+
+    if (action === "reset") {
+      resetRuntimeState();
+      return;
+    }
+
+    if (action === "clear-log") {
+      state.logLines = [];
+      state.ui.log.textContent = "";
+      return;
+    }
+
+    if (button.dataset.sender) {
+      toggleSender(button.dataset.sender);
+    }
+  }
+
+  function renderSenderChips() {
+    if (!state.ui.senderChips) {
+      return;
+    }
+
+    const selected = new Set(parseLines(state.ui.watchedSenders?.value || state.config.watchedSenders).map(senderKey));
+    state.ui.senderChips.innerHTML = "";
+
+    if (!state.recentSenders.length) {
+      const empty = document.createElement("span");
+      empty.className = "chip";
+      empty.textContent = "Nenhum contato detectado ainda";
+      state.ui.senderChips.appendChild(empty);
+      return;
+    }
+
+    for (const sender of state.recentSenders) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "chip";
+      button.dataset.sender = sender;
+      button.textContent = sender;
+      if (selected.has(senderKey(sender))) {
+        button.classList.add("is-selected");
+      }
+      state.ui.senderChips.appendChild(button);
+    }
+  }
+
+  function toggleSender(sender) {
+    const current = parseLines(state.ui.watchedSenders.value);
+    const key = senderKey(sender);
+    const next = current.filter((value) => senderKey(value) !== key);
+
+    if (next.length === current.length) {
+      next.push(sender);
+    }
+
+    state.ui.anySender.checked = false;
+    state.ui.watchedSenders.value = listToText(next);
+    saveConfig(readConfigFromPanel());
+  }
+
+  function loadRecentSendersFromChat() {
+    const found = [];
+    const seen = new Set();
+
+    for (const message of collectMessages(160)) {
+      if (!message.incoming) {
+        continue;
+      }
+
+      const key = senderKey(message.sender);
+      if (!seen.has(key)) {
+        seen.add(key);
+        found.push(message.sender);
+      }
+    }
+
+    state.recentSenders = found.reverse().slice(0, 20);
+    renderSenderChips();
+    log(found.length ? `${found.length} contato(s) detectado(s).` : "Nenhum contato detectado.");
+  }
+
+  function resetRuntimeState() {
+    state.seenIds.clear();
+    state.replyHistory = [];
+    state.lastReplyBySender.clear();
+    state.lastTriggerBySignature.clear();
+    state.pendingReply = false;
+    syncCurrentChat(true);
+    log("Memoria interna resetada.", true);
+  }
+
+  function refreshStatus() {
+    if (!state.ui.status) {
+      return;
+    }
+
+    pruneProtectionState();
+    const chatTitle = getCurrentChatTitle() || "nenhum chat";
+    const senderCount = state.config.anySender ? "qualquer" : parseLines(state.config.watchedSenders).length || "nenhum";
+    state.ui.status.textContent = `Status: ${state.config.active ? "ativo" : "pausado"} | chat: ${chatTitle} | remetentes: ${senderCount} | fila: ${state.pendingReply ? 1 : 0} | janela: ${state.replyHistory.length}`;
+
+    if (state.ui.launcher) {
+      state.ui.launcher.dataset.active = state.config.active ? "true" : "false";
+      state.ui.launcher.textContent = state.config.active ? "WA ON" : "WA OFF";
+    }
+  }
+
+  function canStart() {
+    return Boolean(document.body && document.head && document.querySelector("#pane-side") && document.querySelector("#main"));
+  }
+
+  function start() {
+    if (state.started || !canStart() || document.getElementById(PANEL_ID)) {
       return false;
     }
 
-    state.runtimeStarted = true;
+    state.started = true;
     buildPanel();
     renderConfig();
-    syncCurrentChat();
-    refreshStatus();
+    syncCurrentChat(true);
     attachObserver();
-
     state.pollTimer = window.setInterval(() => {
-      if (!shouldRunBackgroundScan()) {
-        refreshStatus();
-        return;
-      }
-
+      syncCurrentChat();
       attachObserver();
-      refreshStatus();
-      scanMessages();
+      if (state.config.active || isPanelOpen()) {
+        scanMessages();
+      } else {
+        refreshStatus();
+      }
     }, 1200);
 
-    scheduleScan(900);
     window.__waTriggerApi = {
       forceScan: () => scanMessages({ force: true }),
-      getCurrentChatTitle,
-      getCurrentChatKey,
       getConfig: () => ({ ...state.config }),
       saveConfig,
       sendTestMessage: sendManualTestMessage,
+      getCurrentChatTitle,
+      getMessages: () => collectMessages(),
       refreshContacts: loadRecentSendersFromChat,
       resetRuntimeState,
       getState: () => ({
         currentChatKey: state.currentChatKey,
-        pendingReplies: Array.from(state.pendingReplies),
-        processedCount: state.processedMessageIds.size,
+        seenCount: state.seenIds.size,
         recentSenders: [...state.recentSenders],
+        pendingReply: state.pendingReply,
+        active: state.config.active,
       }),
     };
+
     log("Script iniciado.", true);
     return true;
   }
 
-  function scheduleRuntimeBootstrap(delay = 0) {
+  function bootstrap(delay = 1200) {
     window.setTimeout(() => {
-      const runner = () => {
-        if (!startRuntime()) {
-          scheduleRuntimeBootstrap(1200);
-        }
-      };
-
-      if (typeof window.requestIdleCallback === "function") {
-        window.requestIdleCallback(runner, { timeout: 1500 });
-      } else {
-        runner();
+      if (!start()) {
+        bootstrap(1200);
       }
     }, delay);
   }
 
   if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", () => scheduleRuntimeBootstrap(1600), { once: true });
+    document.addEventListener("DOMContentLoaded", () => bootstrap(), { once: true });
   } else {
-    scheduleRuntimeBootstrap(1600);
+    bootstrap();
   }
-
-  window.addEventListener("load", () => scheduleRuntimeBootstrap(2400), { once: true });
 })();
